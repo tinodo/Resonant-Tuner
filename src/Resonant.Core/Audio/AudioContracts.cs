@@ -79,5 +79,6 @@ public interface IReferenceTonePlayer : IAsyncDisposable
 /// <summary>Marshals work to the UI thread without Core depending on WinUI.</summary>
 public interface IUiDispatcher
 {
-    void Post(Action action);
+    /// <summary>Queues the work for the UI thread. Returns false, without running it, once the UI is shutting down.</summary>
+    bool Post(Action action);
 }

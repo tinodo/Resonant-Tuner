@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Resonant.Core.Audio;
 using Resonant.Core.Dsp;
 using Windows.Devices.Enumeration;
@@ -53,6 +54,7 @@ public sealed class AudioGraphTonePlayer : IReferenceTonePlayer
     public async Task<ToneResult> PlayAsync(double frequencyHz, string? outputDeviceId, CancellationToken cancellationToken = default)
     {
         await _lifecycle.WaitAsync(cancellationToken).ConfigureAwait(false);
+        AudioGraph? graph = null;
         try
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
@@ -78,7 +80,7 @@ public sealed class AudioGraphTonePlayer : IReferenceTonePlayer
                 return new ToneResult(false, Text.Format("Windows could not start audio output ({0}).", graphResult.Status));
             }
 
-            var graph = graphResult.Graph;
+            graph = graphResult.Graph;
             var outputResult = await graph.CreateDeviceOutputNodeAsync();
             if (outputResult.Status != AudioDeviceNodeCreationStatus.Success)
             {
@@ -120,6 +122,18 @@ public sealed class AudioGraphTonePlayer : IReferenceTonePlayer
             graph.Start();
             _ = VerifyPlaybackAsync(graph);
             return new ToneResult(true);
+        }
+        catch (Exception ex) when (ex is not (OperationCanceledException or ObjectDisposedException) && RecoverableErrors.IsRecoverable(ex))
+        {
+            // Output devices fail in many ways (a bad frequency, a device that vanished, missing media components). Report
+            // it as a failed result and release whatever was built so far.
+            if (graph is not null && !ReferenceEquals(graph, _graph))
+            {
+                DisposeQuietly(graph);
+            }
+
+            StopCore();
+            return new ToneResult(false, Text.Format("Windows could not start audio output ({0}).", ex.Message));
         }
         finally
         {
@@ -176,20 +190,37 @@ public sealed class AudioGraphTonePlayer : IReferenceTonePlayer
             return;
         }
 
-        if (input is not null)
-        {
-            input.QuantumStarted -= OnInputQuantumStarted;
-            input.AudioFrameCompleted -= OnAudioFrameCompleted;
-        }
-
-        graph.UnrecoverableErrorOccurred -= OnUnrecoverableError;
         try
         {
+            if (input is not null)
+            {
+                input.QuantumStarted -= OnInputQuantumStarted;
+                input.AudioFrameCompleted -= OnAudioFrameCompleted;
+            }
+
+            graph.UnrecoverableErrorOccurred -= OnUnrecoverableError;
             graph.Stop();
+        }
+        catch (Exception ex) when (RecoverableErrors.IsRecoverable(ex))
+        {
+            // A graph whose device has vanished can refuse to stop; it still has to be released.
+            Debug.WriteLine(ex);
         }
         finally
         {
+            DisposeQuietly(graph);
+        }
+    }
+
+    private static void DisposeQuietly(AudioGraph graph)
+    {
+        try
+        {
             graph.Dispose();
+        }
+        catch (Exception ex) when (RecoverableErrors.IsRecoverable(ex))
+        {
+            Debug.WriteLine(ex);
         }
     }
 
@@ -204,7 +235,7 @@ public sealed class AudioGraphTonePlayer : IReferenceTonePlayer
         {
             FillInputQuantum(sender, args);
         }
-        catch (Exception exception) when (exception is InvalidCastException or ArgumentException or InvalidOperationException or System.Runtime.InteropServices.COMException)
+        catch (Exception exception) when (RecoverableErrors.IsRecoverable(exception))
         {
             if (graph is not null)
             {
@@ -273,8 +304,18 @@ public sealed class AudioGraphTonePlayer : IReferenceTonePlayer
         }
     }
 
-    private static void OnAudioFrameCompleted(AudioFrameInputNode sender, AudioFrameCompletedEventArgs args) =>
-        args.Frame.Dispose();
+    private static void OnAudioFrameCompleted(AudioFrameInputNode sender, AudioFrameCompletedEventArgs args)
+    {
+        try
+        {
+            args.Frame.Dispose();
+        }
+        catch (Exception ex) when (RecoverableErrors.IsRecoverable(ex))
+        {
+            // Raised on the audio thread, possibly while the graph is closing.
+            Debug.WriteLine(ex);
+        }
+    }
 
     private async Task VerifyPlaybackAsync(AudioGraph graph)
     {
@@ -301,21 +342,29 @@ public sealed class AudioGraphTonePlayer : IReferenceTonePlayer
         }
         _ = Task.Run(async () =>
         {
-            await _lifecycle.WaitAsync().ConfigureAwait(false);
             try
             {
-                if (!ReferenceEquals(graph, _graph))
+                await _lifecycle.WaitAsync().ConfigureAwait(false);
+                try
                 {
-                    return;
+                    if (!ReferenceEquals(graph, _graph))
+                    {
+                        return;
+                    }
+                    StopCore();
                 }
-                StopCore();
-            }
-            finally
-            {
-                _lifecycle.Release();
-            }
+                finally
+                {
+                    _lifecycle.Release();
+                }
 
-            PlaybackFailed?.Invoke(this, message);
+                PlaybackFailed?.Invoke(this, message);
+            }
+            catch (Exception ex) when (RecoverableErrors.IsRecoverable(ex))
+            {
+                // Runs after the fact on a worker thread (possibly after disposal); there is nobody left to report to.
+                Debug.WriteLine(ex);
+            }
         });
     }
 }

@@ -483,6 +483,9 @@
   <data name="Sharps (C#)" xml:space="preserve">
     <value>Kreuze (C#)</value>
   </data>
+  <data name="Something went wrong: {0}" xml:space="preserve">
+    <value>Etwas ist schiefgelaufen: {0}</value>
+  </data>
   <data name="Sound &amp; display" xml:space="preserve">
     <value>Ton &amp; Anzeige</value>
   </data>

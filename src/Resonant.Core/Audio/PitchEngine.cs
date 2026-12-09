@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Resonant.Core.Dsp;
 using Resonant.Core.Tuning;
 
@@ -65,52 +66,61 @@ public sealed class PitchEngine
         {
             while (await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false))
             {
-                var range = SearchRange;
-                if (range != previousRange)
+                try
                 {
-                    _tracker.Reset();
-                    hasInvalidStreak = false;
-                    previousRange = range;
-                }
-
-                var length = Math.Min(WindowLength(sampleRate, range.MinHz), buffer.Length);
-                var now = _time.GetTimestamp();
-
-                PitchReading reading;
-                if (!_ring.TryCopyLatest(buffer.AsSpan(0, length)))
-                {
-                    reading = PitchReading.Invalid(now, PitchRejection.InsufficientData);
-                }
-                else
-                {
-                    var estimate = _tracker.Track(_estimator.Estimate(buffer.AsSpan(0, length), sampleRate, range));
-                    reading = estimate.IsValid
-                        ? PitchReading.Valid(now, estimate)
-                        : PitchReading.Invalid(now, estimate.Rejection, estimate.Rms, estimate.IsClipping, estimate.Confidence);
-                }
-
-                if (reading.IsValid)
-                {
-                    hasInvalidStreak = false;
-                }
-                else
-                {
-                    if (!hasInvalidStreak)
-                    {
-                        hasInvalidStreak = true;
-                        invalidSince = now;
-                    }
-                    else if (_time.GetElapsedTime(invalidSince, now) > ResetAfterInvalid)
+                    var range = SearchRange;
+                    if (range != previousRange)
                     {
                         _tracker.Reset();
                         hasInvalidStreak = false;
+                        previousRange = range;
                     }
-                }
 
-                Volatile.Write(ref _spectrum, _ring.TryCopyLatest(spectrumBuffer)
-                    ? spectrumAnalyzer.Analyze(spectrumBuffer, sampleRate)
-                    : []);
-                ReadingProduced?.Invoke(reading);
+                    var length = Math.Min(WindowLength(sampleRate, range.MinHz), buffer.Length);
+                    var now = _time.GetTimestamp();
+
+                    PitchReading reading;
+                    if (!_ring.TryCopyLatest(buffer.AsSpan(0, length)))
+                    {
+                        reading = PitchReading.Invalid(now, PitchRejection.InsufficientData);
+                    }
+                    else
+                    {
+                        var estimate = _tracker.Track(_estimator.Estimate(buffer.AsSpan(0, length), sampleRate, range));
+                        reading = estimate.IsValid
+                            ? PitchReading.Valid(now, estimate)
+                            : PitchReading.Invalid(now, estimate.Rejection, estimate.Rms, estimate.IsClipping, estimate.Confidence);
+                    }
+
+                    if (reading.IsValid)
+                    {
+                        hasInvalidStreak = false;
+                    }
+                    else
+                    {
+                        if (!hasInvalidStreak)
+                        {
+                            hasInvalidStreak = true;
+                            invalidSince = now;
+                        }
+                        else if (_time.GetElapsedTime(invalidSince, now) > ResetAfterInvalid)
+                        {
+                            _tracker.Reset();
+                            hasInvalidStreak = false;
+                        }
+                    }
+
+                    Volatile.Write(ref _spectrum, _ring.TryCopyLatest(spectrumBuffer)
+                        ? spectrumAnalyzer.Analyze(spectrumBuffer, sampleRate)
+                        : []);
+                    ReadingProduced?.Invoke(reading);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException && RecoverableErrors.IsRecoverable(ex))
+                {
+                    // One bad tick (an estimator defect or a failing subscriber) must not end the analysis,
+                    // and must not fault the task that StopAsync later awaits.
+                    Debug.WriteLine(ex);
+                }
             }
         }
         catch (OperationCanceledException)

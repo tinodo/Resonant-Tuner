@@ -31,12 +31,15 @@ public partial class App : Application
 
         UnhandledException += (_, args) =>
         {
-            Debug.WriteLine(args.Exception.ToString());
-            Console.Error.WriteLine(args.Exception.ToString());
+            Debug.WriteLine(args.Exception?.ToString());
+            Console.Error.WriteLine(args.Exception?.ToString());
             if (Debugger.IsAttached)
             {
                 Debugger.Break();
             }
+
+            // A survivable error is shown in the message bar and the app carries on; anything else still ends the process.
+            args.Handled = AppErrors.TryHandle(args.Exception);
         };
         InitializeComponent();
     }

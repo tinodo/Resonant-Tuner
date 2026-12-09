@@ -279,7 +279,7 @@ public sealed class SettingsViewModel : ObservableBase
                 DeviceStatus = Text.Format("{0} input and {1} output devices found.", inputs.Count, outputs.Count);
             });
         }
-        catch (Exception ex) when (ex is InvalidOperationException or System.Runtime.InteropServices.COMException)
+        catch (Exception ex) when (AppErrors.IsRecoverable(ex))
         {
             await UpdateDevicesOnUiAsync(() =>
             {
@@ -291,25 +291,25 @@ public sealed class SettingsViewModel : ObservableBase
     private Task UpdateDevicesOnUiAsync(Action update)
     {
         var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        try
+        var queued = _ui.Post(() =>
         {
-            _ui.Post(() =>
+            try
             {
-                try
-                {
-                    update();
-                    completion.SetResult();
-                }
-                catch (Exception ex)
-                {
-                    completion.SetException(ex);
-                }
-            });
-        }
-        catch (Exception ex)
+                update();
+                completion.SetResult();
+            }
+            catch (Exception ex)
+            {
+                completion.SetException(ex);
+            }
+        });
+
+        if (!queued)
         {
-            completion.TrySetException(ex);
+            // The UI is shutting down: there is nothing left to update, and nobody to wait for.
+            completion.TrySetResult();
         }
+
         return completion.Task;
     }
 
@@ -320,7 +320,7 @@ public sealed class SettingsViewModel : ObservableBase
             await change;
             _ui.Post(() => DeviceStatus = _controller.Snapshot.Message ?? _controller.Snapshot.ReferenceMessage ?? Text.Get("Audio device selection updated."));
         }
-        catch (Exception exception) when (exception is InvalidOperationException or System.Runtime.InteropServices.COMException)
+        catch (Exception exception) when (AppErrors.IsRecoverable(exception))
         {
             _ui.Post(() => DeviceStatus = Text.Get("Audio device could not be changed: ") + exception.Message);
         }

@@ -75,6 +75,11 @@ public sealed class AsyncRelayCommand : ICommand
         {
             await _execute(parameter);
         }
+        catch (Exception ex) when (AppErrors.IsRecoverable(ex))
+        {
+            // An async void method has nobody to throw to: an escaping exception would end the app.
+            AppErrors.Report(ex);
+        }
         finally
         {
             _running = false;
