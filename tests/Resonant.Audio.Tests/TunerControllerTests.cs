@@ -807,4 +807,50 @@ public sealed class TunerControllerTests
 
         Assert.AreEqual(CaptureState.Stopped, capture.Status.State);
     }
+
+    [TestMethod]
+    public async Task AStaleDeviceLossDoesNotStopTheInputThatReplacedIt()
+    {
+        var (controller, capture, _) = Create();
+        await using (controller)
+        {
+            await controller.StartAsync(new CaptureRequest());
+            var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            capture.StartBarrier = release.Task;
+
+            var change = controller.ChangeInputAsync(new CaptureRequest("usb-input", 0));
+            await WaitUntilAsync(() => capture.StartCount == 2);
+            capture.SimulateDeviceLost();
+            release.SetResult(true);
+            await change.WaitAsync(Timeout);
+            await Task.Delay(150);
+
+            Assert.AreEqual(CaptureState.Running, capture.Status.State);
+            Assert.AreEqual(1, capture.StopCount);
+            Assert.AreNotEqual(TunerState.DeviceLost, controller.Snapshot.State);
+        }
+    }
+
+    [TestMethod]
+    public async Task AStaleOutputFailureDoesNotClearTheToneThatReplacedIt()
+    {
+        var (controller, _, player) = Create();
+        await using (controller)
+        {
+            await controller.PlayReferenceAsync(controller.Session.Targets[0], null);
+            var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            player.PlaybackBarrier = release.Task;
+
+            var retune = controller.RetuneReferenceAsync(controller.Session.Targets[1], null);
+            await WaitUntilAsync(() => player.PlayCount == 2);
+            player.SimulateOutputFailure("The first output was unplugged.");
+            release.SetResult(true);
+            await retune.WaitAsync(Timeout);
+            await Task.Delay(150);
+
+            Assert.IsTrue(player.IsPlaying);
+            Assert.IsTrue(controller.IsReferencePlaying);
+            Assert.IsNull(controller.Snapshot.ReferenceMessage);
+        }
+    }
 }

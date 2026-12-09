@@ -405,10 +405,10 @@ public sealed class TunerController : IAsyncDisposable
             return;
         }
 
-        _ = HandleCaptureLostAsync(status);
+        _ = HandleCaptureLostAsync();
     }
 
-    private async Task HandleCaptureLostAsync(CaptureStatus status)
+    private async Task HandleCaptureLostAsync()
     {
         try
         {
@@ -420,9 +420,17 @@ public sealed class TunerController : IAsyncDisposable
                     return;
                 }
 
+                // The notification can be stale once the gate is free (the input was switched or paused meanwhile), so act on
+                // what the capture reports now.
+                var current = _capture.Status;
+                if (current.State is not (CaptureState.DeviceLost or CaptureState.Error))
+                {
+                    return;
+                }
+
                 await StopCoreAsync().ConfigureAwait(false);
-                var state = status.State == CaptureState.DeviceLost ? TunerState.DeviceLost : TunerState.Error;
-                SetState(state, status.Message ?? Text.Get("The audio input stopped unexpectedly."), status.Failure);
+                var state = current.State == CaptureState.DeviceLost ? TunerState.DeviceLost : TunerState.Error;
+                SetState(state, current.Message ?? Text.Get("The audio input stopped unexpectedly."), current.Failure);
             }
             finally
             {
@@ -443,17 +451,19 @@ public sealed class TunerController : IAsyncDisposable
             return;
         }
 
-        _ = HandlePlaybackFailedAsync(message);
+        _ = HandlePlaybackFailedAsync(message, Volatile.Read(ref _referenceVersion));
     }
 
-    private async Task HandlePlaybackFailedAsync(string message)
+    private async Task HandlePlaybackFailedAsync(string message, int version)
     {
         try
         {
             await _gate.WaitAsync().ConfigureAwait(false);
             try
             {
-                if (_disposed)
+                // The notification can be stale once the gate is free: a newer tone plays, or the user stopped or switched the
+                // tone since it was raised.
+                if (_disposed || version != Volatile.Read(ref _referenceVersion) || _player.IsPlaying)
                 {
                     return;
                 }

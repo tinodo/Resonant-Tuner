@@ -281,22 +281,38 @@ public sealed class AudioGraphCapture : IAudioCapture
     /// <summary>
     /// A status change that ends the capture makes the controller stop and dispose this very graph. That must not happen
     /// inside the audio engine's own callback (the engine could end up waiting on itself), so it is raised from a worker once
-    /// the callback has returned, and only if the same capture session is still current.
+    /// the callback has returned. The session check and the publication happen under the lifecycle lock that serializes
+    /// session replacement, so a report of a replaced session can never become the status of its successor.
     /// </summary>
     private void ReportFromCallback(CaptureSession session, CaptureStatus status) =>
-        _ = Task.Run(() =>
+        _ = Task.Run(async () =>
         {
-            if (IsCurrent(session))
+            try
             {
-                SetStatus(status);
+                await _lifecycle.WaitAsync().ConfigureAwait(false);
+                try
+                {
+                    if (IsCurrent(session))
+                    {
+                        SetStatus(status);
+                    }
+                }
+                finally
+                {
+                    _lifecycle.Release();
+                }
+            }
+            catch (Exception ex) when (RecoverableErrors.IsRecoverable(ex))
+            {
+                Debug.WriteLine(ex);
             }
         });
 
     private void OnDefaultCaptureDeviceChanged(object sender, DefaultAudioCaptureDeviceChangedEventArgs args)
     {
-        if (Volatile.Read(ref _session) is { UsingDefaultDevice: true } && args.Role == AudioDeviceRole.Default && Status.State == CaptureState.Running)
+        if (Volatile.Read(ref _session) is { UsingDefaultDevice: true } session && args.Role == AudioDeviceRole.Default && Status.State == CaptureState.Running)
         {
-            SetStatus(new CaptureStatus(
+            ReportFromCallback(session, new CaptureStatus(
                 CaptureState.DeviceLost,
                 CaptureFailureKind.DeviceLost,
                 Text.Get("The default microphone changed. Press Start to listen on the new device.")));
