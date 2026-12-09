@@ -128,4 +128,60 @@ public sealed class CustomTuningValidatorTests
         Assert.IsNull(result.Preset);
         Assert.IsTrue(result.Errors.Count >= 3, string.Join("|", result.Errors));
     }
+
+    [TestMethod]
+    [DataRow(InstrumentKind.Mandolin, "F#6")]
+    [DataRow(InstrumentKind.Bass, "A#0")]
+    [DataRow(InstrumentKind.Guitar, "F#5")]
+    public void RejectsANoteThatCanLeaveTheMeasurableRange(InstrumentKind instrument, string note)
+    {
+        var result = CustomTuningValidator.Validate("Edge", instrument, 1, note);
+
+        Assert.IsFalse(result.IsValid);
+        Assert.IsNull(result.Preset);
+        Assert.HasCount(1, result.Errors);
+        StringAssert.Contains(result.Errors[0], note);
+    }
+
+    [TestMethod]
+    [DataRow(InstrumentKind.Mandolin, "F6")]
+    [DataRow(InstrumentKind.Bass, "B0")]
+    [DataRow(InstrumentKind.Guitar, "F5")]
+    [DataRow(InstrumentKind.Violin, "F#5")]
+    public void AcceptsTheLimitsThatStayMeasurable(InstrumentKind instrument, string note)
+    {
+        Assert.IsTrue(CustomTuningValidator.Validate("Edge", instrument, 1, note).IsValid);
+    }
+
+    [TestMethod]
+    public void EveryAcceptedNoteStaysMeasurableAtEveryReferencePitchAndCapo()
+    {
+        var accepted = 0;
+        foreach (var instrument in Enum.GetValues<InstrumentKind>())
+        {
+            for (var midi = Note.MinMidi; midi <= Note.MaxMidi; midi++)
+            {
+                var name = new Note(midi).ToString();
+                var result = CustomTuningValidator.Validate("Sweep", instrument, 1, name);
+                if (!result.IsValid)
+                {
+                    continue;
+                }
+
+                accepted++;
+                foreach (var a4 in new[] { NoteMath.MinA4Hz, NoteMath.DefaultA4Hz, NoteMath.MaxA4Hz })
+                {
+                    foreach (var capo in new[] { 0, TuningSettings.MaxCapoSemitones })
+                    {
+                        var target = result.Preset!.GetTargets(new TuningSettings { A4Hz = a4, CapoSemitones = capo })[0];
+                        Assert.IsTrue(
+                            target.Hz is >= NoteMath.MinSupportedHz and <= NoteMath.MaxSupportedHz,
+                            $"{instrument} {name} at A4 {a4}, capo {capo}: {target.Hz:F2} Hz");
+                    }
+                }
+            }
+        }
+
+        Assert.IsGreaterThan(100, accepted);
+    }
 }
