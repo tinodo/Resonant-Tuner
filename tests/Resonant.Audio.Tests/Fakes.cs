@@ -150,3 +150,21 @@ internal sealed class ThrowingEstimator : IPitchEstimator
         throw new InvalidOperationException("Estimator defect.");
     }
 }
+
+/// <summary>Works for a number of calls, then develops a defect.</summary>
+internal sealed class FailingAfterEstimator : IPitchEstimator
+{
+    private readonly YinPitchEstimator _inner = new();
+    private readonly int _workingCalls;
+    private int _calls;
+
+    public FailingAfterEstimator(int workingCalls)
+    {
+        _workingCalls = workingCalls;
+    }
+
+    public PitchEstimate Estimate(ReadOnlySpan<float> samples, int sampleRate, PitchSearchRange range) =>
+        Interlocked.Increment(ref _calls) > _workingCalls
+            ? throw new InvalidOperationException("Estimator defect.")
+            : _inner.Estimate(samples, sampleRate, range);
+}

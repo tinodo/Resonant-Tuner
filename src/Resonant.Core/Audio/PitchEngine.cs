@@ -66,6 +66,7 @@ public sealed class PitchEngine
         {
             while (await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false))
             {
+                PitchReading reading;
                 try
                 {
                     var range = SearchRange;
@@ -79,7 +80,6 @@ public sealed class PitchEngine
                     var length = Math.Min(WindowLength(sampleRate, range.MinHz), buffer.Length);
                     var now = _time.GetTimestamp();
 
-                    PitchReading reading;
                     if (!_ring.TryCopyLatest(buffer.AsSpan(0, length)))
                     {
                         reading = PitchReading.Invalid(now, PitchRejection.InsufficientData);
@@ -113,12 +113,24 @@ public sealed class PitchEngine
                     Volatile.Write(ref _spectrum, _ring.TryCopyLatest(spectrumBuffer)
                         ? spectrumAnalyzer.Analyze(spectrumBuffer, sampleRate)
                         : []);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException && RecoverableErrors.IsRecoverable(ex))
+                {
+                    // An analysis defect on unusual input must not end the loop or fault the task that StopAsync later awaits.
+                    // An invalid reading is still published, so the pitch, the in-tune lock and the spectrum expire instead
+                    // of staying on screen as if they were live.
+                    Debug.WriteLine(ex);
+                    Volatile.Write(ref _spectrum, []);
+                    reading = PitchReading.Invalid(_time.GetTimestamp(), PitchRejection.InvalidSamples);
+                }
+
+                try
+                {
                     ReadingProduced?.Invoke(reading);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException && RecoverableErrors.IsRecoverable(ex))
                 {
-                    // One bad tick (an estimator defect or a failing subscriber) must not end the analysis,
-                    // and must not fault the task that StopAsync later awaits.
+                    // A failing subscriber must not end the analysis either.
                     Debug.WriteLine(ex);
                 }
             }

@@ -31,6 +31,7 @@ public sealed class AudioGraphCapture : IAudioCapture
     private bool _usingDefaultDevice;
     private bool _disposed;
     private int _callbackFailed;
+    private int _generation;
     private CaptureStatus _status = new(CaptureState.Stopped);
 
     public CaptureStatus Status
@@ -210,6 +211,8 @@ public sealed class AudioGraphCapture : IAudioCapture
 
     private void StopCore()
     {
+        // Callbacks that are still in flight, or queued, belong to the graph being torn down and must not be reported.
+        Interlocked.Increment(ref _generation);
         MediaDevice.DefaultAudioCaptureDeviceChanged -= OnDefaultCaptureDeviceChanged;
 
         var graph = _graph;
@@ -278,6 +281,7 @@ public sealed class AudioGraphCapture : IAudioCapture
 
     private void OnQuantumStarted(AudioGraph sender, object args)
     {
+        var generation = Volatile.Read(ref _generation);
         var output = _output;
         var sink = _sink;
         if (output is null || sink is null)
@@ -293,17 +297,31 @@ public sealed class AudioGraphCapture : IAudioCapture
         catch (Exception ex) when (RecoverableErrors.IsRecoverable(ex))
         {
             // This runs on the audio engine's own thread, where an escaping exception would end the process. A callback that
-            // races with Stop is expected and ignored; any other failure is reported once as an input that stopped.
-            if (ReferenceEquals(sender, _graph) && Interlocked.Exchange(ref _callbackFailed, 1) == 0)
+            // races with Stop belongs to an older generation and is expected; any other failure is reported once.
+            if (generation == Volatile.Read(ref _generation) && Interlocked.Exchange(ref _callbackFailed, 1) == 0)
             {
                 Debug.WriteLine(ex);
-                SetStatus(new CaptureStatus(
+                ReportFromCallback(generation, new CaptureStatus(
                     CaptureState.Error,
                     CaptureFailureKind.Unknown,
                     Text.Get("The audio input stopped unexpectedly.")));
             }
         }
     }
+
+    /// <summary>
+    /// A status change that ends the capture makes the controller stop and dispose this very graph. That must not happen
+    /// inside the audio engine's own callback (the engine could end up waiting on itself), so it is raised from a worker once
+    /// the callback has returned, and only if the same capture session is still current.
+    /// </summary>
+    private void ReportFromCallback(int generation, CaptureStatus status) =>
+        _ = Task.Run(() =>
+        {
+            if (generation == Volatile.Read(ref _generation))
+            {
+                SetStatus(status);
+            }
+        });
 
     private unsafe void CopyFrame(AudioFrame frame, ISampleSink sink)
     {
@@ -337,7 +355,7 @@ public sealed class AudioGraphCapture : IAudioCapture
     }
 
     private void OnUnrecoverableError(AudioGraph sender, AudioGraphUnrecoverableErrorOccurredEventArgs args) =>
-        SetStatus(new CaptureStatus(
+        ReportFromCallback(Volatile.Read(ref _generation), new CaptureStatus(
             CaptureState.DeviceLost,
             CaptureFailureKind.DeviceLost,
             Text.Get("The microphone stopped responding. Reconnect it, then press Start.")));

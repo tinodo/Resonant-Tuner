@@ -716,6 +716,23 @@ public sealed class TunerControllerTests
     }
 
     [TestMethod]
+    public async Task ReadingsExpireWhenTheEstimatorStartsFailingAfterAValidReading()
+    {
+        var controller = new TunerController(new FakeAudioCapture(110.0), new FakeTonePlayer(), new TuningSession(), new FailingAfterEstimator(workingCalls: 40));
+        controller.ConfigureTuning(TuningPresets.GuitarStandard, TuningSettings.Default);
+        await using (controller)
+        {
+            await controller.StartAsync(new CaptureRequest());
+            await WaitForAsync(controller, s => s.Feedback.HasReading && !s.Feedback.IsStale);
+
+            var expired = await WaitForAsync(controller, s => s.Feedback.IsStale || !s.Feedback.HasReading);
+
+            Assert.IsTrue(expired.Feedback.IsStale || !expired.Feedback.HasReading);
+            Assert.IsTrue(controller.Spectrum.IsEmpty);
+        }
+    }
+
+    [TestMethod]
     public async Task AFailingSubscriberDoesNotStopTheOthersOrTheAnalysis()
     {
         var (controller, _, _) = Create();
