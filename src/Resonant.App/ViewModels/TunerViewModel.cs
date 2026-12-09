@@ -65,13 +65,13 @@ public sealed class TunerViewModel : ObservableBase
         _snapshot = controller.Snapshot;
         _refreshTimer = DispatcherQueue.GetForCurrentThread().CreateTimer();
         _refreshTimer.Interval = TimeSpan.FromMilliseconds(125);
-        _refreshTimer.Tick += (_, _) =>
+        _refreshTimer.Tick += (_, _) => AppErrors.Guard(() =>
         {
             if (Interlocked.Exchange(ref _pending, null) is { } latest)
             {
                 UpdateFromSnapshot(latest);
             }
-        };
+        });
         _refreshTimer.Start();
 
         ToggleCaptureCommand = new AsyncRelayCommand(_ => ToggleCaptureAsync());

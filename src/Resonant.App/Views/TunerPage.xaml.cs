@@ -54,13 +54,13 @@ public sealed partial class TunerPage : Page
         if (sender is not MenuFlyout menu)
             return;
 
-        PopulateDeviceMenu(menu);
         try
         {
+            PopulateDeviceMenu(menu);
             await Settings.RefreshDevicesAsync();
             PopulateDeviceMenu(menu);
         }
-        catch (Exception exception)
+        catch (Exception exception) when (AppErrors.IsRecoverable(exception))
         {
             System.Diagnostics.Debug.WriteLine(exception);
             AddDeviceStatus(menu, Text.Get("Audio devices could not be listed: ") + exception.Message);
