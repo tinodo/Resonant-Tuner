@@ -761,4 +761,50 @@ public sealed class TunerControllerTests
             StringAssert.Contains(controller.Snapshot.ReferenceMessage ?? string.Empty, "frequencyHz");
         }
     }
+
+    [TestMethod]
+    public async Task DisposingWhileAStartIsInFlightWaitsForItAndLeavesNothingRunning()
+    {
+        var (controller, capture, _) = Create();
+        var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        capture.StartBarrier = release.Task;
+
+        var start = controller.StartAsync(new CaptureRequest());
+        await WaitUntilAsync(() => capture.StartCount == 1);
+        var dispose = controller.DisposeAsync().AsTask();
+        release.SetResult(true);
+
+        await Task.WhenAll(start, dispose).WaitAsync(Timeout);
+
+        Assert.AreEqual(CaptureState.Stopped, capture.Status.State);
+        Assert.AreEqual(TunerState.Stopped, controller.Snapshot.State);
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => controller.StartAsync(new CaptureRequest()));
+        Assert.AreEqual(1, capture.StartCount);
+    }
+
+    [TestMethod]
+    public async Task OperationsQueuedBehindADisposalCompleteInsteadOfWaitingForever()
+    {
+        var (controller, capture, _) = Create();
+        var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        capture.StartBarrier = release.Task;
+
+        var start = controller.StartAsync(new CaptureRequest());
+        await WaitUntilAsync(() => capture.StartCount == 1);
+        var queued = controller.ChangeInputAsync(new CaptureRequest("usb-input", 0));
+        var dispose = controller.DisposeAsync().AsTask();
+        release.SetResult(true);
+
+        await Task.WhenAll(start, dispose).WaitAsync(Timeout);
+        try
+        {
+            await queued.WaitAsync(Timeout);
+        }
+        catch (ObjectDisposedException)
+        {
+            // Refused because the disposal got the gate first; what matters is that the call ended.
+        }
+
+        Assert.AreEqual(CaptureState.Stopped, capture.Status.State);
+    }
 }

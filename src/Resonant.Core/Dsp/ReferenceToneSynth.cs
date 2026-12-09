@@ -1,6 +1,9 @@
 namespace Resonant.Core.Dsp;
 
-/// <summary>Sine reference tone with a short attack and release envelope. Not thread-safe; call from one render thread.</summary>
+/// <summary>
+/// Sine reference tone with a short attack and release envelope. <see cref="Render"/> belongs to one render thread;
+/// <see cref="BeginRelease"/> may be called from any thread.
+/// </summary>
 public sealed class ReferenceToneSynth
 {
     private enum Stage
@@ -19,7 +22,8 @@ public sealed class ReferenceToneSynth
     private readonly double _releaseStep;
     private double _phase;
     private double _envelope;
-    private Stage _stage = Stage.Attack;
+    private volatile Stage _stage = Stage.Attack;
+    private int _releaseRequested;
 
     public ReferenceToneSynth(int sampleRate, double frequencyHz, double volume = DefaultVolume, double attackMs = 15, double releaseMs = 40)
     {
@@ -33,17 +37,17 @@ public sealed class ReferenceToneSynth
 
     public bool IsFinished => _stage == Stage.Done;
 
-    public void BeginRelease()
-    {
-        if (_stage != Stage.Done)
-        {
-            _stage = Stage.Release;
-        }
-    }
+    /// <summary>Asks for the fade-out. The render thread starts it at its next <see cref="Render"/>, so a request can never be overwritten by the envelope.</summary>
+    public void BeginRelease() => Volatile.Write(ref _releaseRequested, 1);
 
     /// <summary>Fills the span with mono samples; silence once the release has finished.</summary>
     public void Render(Span<float> destination)
     {
+        if (Volatile.Read(ref _releaseRequested) != 0 && _stage is Stage.Attack or Stage.Sustain)
+        {
+            _stage = Stage.Release;
+        }
+
         for (var i = 0; i < destination.Length; i++)
         {
             switch (_stage)

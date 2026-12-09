@@ -29,6 +29,7 @@ public sealed class TunerController : IAsyncDisposable
     private readonly ITuningSession _session;
     private readonly SampleRingBuffer _ring = new(RingCapacity);
     private readonly PitchEngine _engine;
+    // The gate is never disposed: a waiter or a releaser racing a disposal would fail or hang. Disposal is the flag, set under the gate.
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly object _stateSync = new();
 
@@ -43,7 +44,7 @@ public sealed class TunerController : IAsyncDisposable
     private string? _message;
     private CaptureFailureKind _failure;
     private PitchReading? _lastReading;
-    private bool _disposed;
+    private volatile bool _disposed;
 
     public TunerController(
         IAudioCapture capture,
@@ -257,18 +258,30 @@ public sealed class TunerController : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
-        if (_disposed)
+        // Through the same gate as every other operation: a start that is still in flight finishes first and is then stopped,
+        // and an operation queued behind this one finds the controller disposed instead of waiting on a gate nobody releases.
+        await _gate.WaitAsync().ConfigureAwait(false);
+        try
         {
-            return;
-        }
+            if (_disposed)
+            {
+                return;
+            }
 
-        _disposed = true;
-        _capture.StatusChanged -= OnCaptureStatusChanged;
-        _player.PlaybackFailed -= OnPlaybackFailed;
-        _engine.ReadingProduced -= OnReading;
-        await StopCoreAsync().ConfigureAwait(false);
-        await StopPlayerQuietlyAsync().ConfigureAwait(false);
-        _gate.Dispose();
+            _disposed = true;
+            _capture.StatusChanged -= OnCaptureStatusChanged;
+            _player.PlaybackFailed -= OnPlaybackFailed;
+            _engine.ReadingProduced -= OnReading;
+            await StopCoreAsync().ConfigureAwait(false);
+            await StopPlayerQuietlyAsync().ConfigureAwait(false);
+            Volatile.Write(ref _referencePlaying, false);
+            _referenceTarget = null;
+            SetState(TunerState.Stopped, null, CaptureFailureKind.None, publish: false);
+        }
+        finally
+        {
+            _gate.Release();
+        }
     }
 
     private async Task StartCoreAsync(CaptureRequest request, CancellationToken cancellationToken)

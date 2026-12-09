@@ -847,6 +847,52 @@ public sealed class ReferenceToneSynthTests
         Assert.IsTrue(synth.IsFinished);
         Assert.AreEqual(0f, tail[^1]);
     }
+
+    [TestMethod]
+    public void ReleaseRequestedWhileStillAttackingFadesOutFromThatLevel()
+    {
+        var synth = new ReferenceToneSynth(48000, 110.0, volume: 1.0, attackMs: 15);
+        synth.Render(new float[240]);
+        synth.BeginRelease();
+        var tail = new float[4800];
+        synth.Render(tail);
+
+        Assert.IsTrue(synth.IsFinished);
+        Assert.IsLessThan(0.34f, tail.Max(sample => Math.Abs(sample)), "The tone must fade from where the attack stopped, not rise to full level.");
+    }
+
+    [TestMethod]
+    public async Task ReleaseRequestedFromAnotherThreadWhileRenderingIsNeverLost()
+    {
+        var block = new float[48];
+        for (var run = 0; run < 100; run++)
+        {
+            var synth = new ReferenceToneSynth(48000, 110.0);
+            using var requested = new ManualResetEventSlim();
+            var requester = Task.Run(() =>
+            {
+                requested.Wait();
+                synth.BeginRelease();
+            });
+
+            for (var index = 0; index < 200; index++)
+            {
+                synth.Render(block);
+                if (index == run % 25)
+                {
+                    requested.Set();
+                }
+            }
+
+            await requester;
+            for (var index = 0; index < 2000 && !synth.IsFinished; index++)
+            {
+                synth.Render(block);
+            }
+
+            Assert.IsTrue(synth.IsFinished, $"Run {run}: the release request was lost.");
+        }
+    }
 }
 
 [TestClass]
