@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Resonant.Core.Audio;
 using Windows.Devices.Enumeration;
 using Windows.Media;
@@ -29,6 +30,8 @@ public sealed class AudioGraphCapture : IAudioCapture
     private float[] _mono = new float[4096];
     private bool _usingDefaultDevice;
     private bool _disposed;
+    private int _callbackFailed;
+    private int _generation;
     private CaptureStatus _status = new(CaptureState.Stopped);
 
     public CaptureStatus Status
@@ -62,10 +65,12 @@ public sealed class AudioGraphCapture : IAudioCapture
         ArgumentNullException.ThrowIfNull(request);
         ArgumentNullException.ThrowIfNull(sink);
         await _lifecycle.WaitAsync(cancellationToken).ConfigureAwait(false);
+        AudioGraph? graph = null;
         try
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             StopCore();
+            Interlocked.Exchange(ref _callbackFailed, 0);
             SetStatus(new CaptureStatus(CaptureState.RequestingPermission));
 
             DeviceInformation? device = null;
@@ -107,7 +112,7 @@ public sealed class AudioGraphCapture : IAudioCapture
                     Text.Format("Windows could not start the audio engine ({0}).", graphResult.Status));
             }
 
-            var graph = graphResult.Graph;
+            graph = graphResult.Graph;
             var format = graph.EncodingProperties;
             if (format.SampleRate < MinSampleRate)
             {
@@ -154,6 +159,18 @@ public sealed class AudioGraphCapture : IAudioCapture
             // Whether Windows applied raw (unprocessed) capture cannot be confirmed here, so it is reported as unknown.
             return new CaptureStartResult(true, new AudioFormat((int)format.SampleRate, _channels));
         }
+        catch (Exception ex) when (ex is not (OperationCanceledException or ObjectDisposedException) && RecoverableErrors.IsRecoverable(ex))
+        {
+            // Drivers and Windows report failures as many exception types (access denied, not implemented, missing media
+            // components, ...). Starting is reported as a failed result, and a half-built graph is released here.
+            if (graph is not null && !ReferenceEquals(graph, _graph))
+            {
+                DisposeQuietly(graph);
+            }
+
+            StopCore();
+            return Fail(CaptureFailureKind.Unknown, Text.Format("The microphone could not be started: {0}", ex.Message));
+        }
         finally
         {
             _lifecycle.Release();
@@ -194,6 +211,8 @@ public sealed class AudioGraphCapture : IAudioCapture
 
     private void StopCore()
     {
+        // Callbacks that are still in flight, or queued, belong to the graph being torn down and must not be reported.
+        Interlocked.Increment(ref _generation);
         MediaDevice.DefaultAudioCaptureDeviceChanged -= OnDefaultCaptureDeviceChanged;
 
         var graph = _graph;
@@ -205,15 +224,32 @@ public sealed class AudioGraphCapture : IAudioCapture
             return;
         }
 
-        graph.QuantumStarted -= OnQuantumStarted;
-        graph.UnrecoverableErrorOccurred -= OnUnrecoverableError;
         try
         {
+            graph.QuantumStarted -= OnQuantumStarted;
+            graph.UnrecoverableErrorOccurred -= OnUnrecoverableError;
             graph.Stop();
+        }
+        catch (Exception ex) when (RecoverableErrors.IsRecoverable(ex))
+        {
+            // A graph whose device has vanished can refuse to stop; it still has to be released.
+            Debug.WriteLine(ex);
         }
         finally
         {
+            DisposeQuietly(graph);
+        }
+    }
+
+    private static void DisposeQuietly(AudioGraph graph)
+    {
+        try
+        {
             graph.Dispose();
+        }
+        catch (Exception ex) when (RecoverableErrors.IsRecoverable(ex))
+        {
+            Debug.WriteLine(ex);
         }
     }
 
@@ -224,11 +260,28 @@ public sealed class AudioGraphCapture : IAudioCapture
             _status = status;
         }
 
-        StatusChanged?.Invoke(this, status);
+        if (StatusChanged is not { } handlers)
+        {
+            return;
+        }
+
+        // Also raised from audio and driver threads: one failing subscriber must not end the process.
+        foreach (var handler in handlers.GetInvocationList())
+        {
+            try
+            {
+                ((EventHandler<CaptureStatus>)handler)(this, status);
+            }
+            catch (Exception ex) when (RecoverableErrors.IsRecoverable(ex))
+            {
+                Debug.WriteLine(ex);
+            }
+        }
     }
 
     private void OnQuantumStarted(AudioGraph sender, object args)
     {
+        var generation = Volatile.Read(ref _generation);
         var output = _output;
         var sink = _sink;
         if (output is null || sink is null)
@@ -236,9 +289,39 @@ public sealed class AudioGraphCapture : IAudioCapture
             return;
         }
 
-        using var frame = output.GetFrame();
-        CopyFrame(frame, sink);
+        try
+        {
+            using var frame = output.GetFrame();
+            CopyFrame(frame, sink);
+        }
+        catch (Exception ex) when (RecoverableErrors.IsRecoverable(ex))
+        {
+            // This runs on the audio engine's own thread, where an escaping exception would end the process. A callback that
+            // races with Stop belongs to an older generation and is expected; any other failure is reported once.
+            if (generation == Volatile.Read(ref _generation) && Interlocked.Exchange(ref _callbackFailed, 1) == 0)
+            {
+                Debug.WriteLine(ex);
+                ReportFromCallback(generation, new CaptureStatus(
+                    CaptureState.Error,
+                    CaptureFailureKind.Unknown,
+                    Text.Get("The audio input stopped unexpectedly.")));
+            }
+        }
     }
+
+    /// <summary>
+    /// A status change that ends the capture makes the controller stop and dispose this very graph. That must not happen
+    /// inside the audio engine's own callback (the engine could end up waiting on itself), so it is raised from a worker once
+    /// the callback has returned, and only if the same capture session is still current.
+    /// </summary>
+    private void ReportFromCallback(int generation, CaptureStatus status) =>
+        _ = Task.Run(() =>
+        {
+            if (generation == Volatile.Read(ref _generation))
+            {
+                SetStatus(status);
+            }
+        });
 
     private unsafe void CopyFrame(AudioFrame frame, ISampleSink sink)
     {
@@ -272,7 +355,7 @@ public sealed class AudioGraphCapture : IAudioCapture
     }
 
     private void OnUnrecoverableError(AudioGraph sender, AudioGraphUnrecoverableErrorOccurredEventArgs args) =>
-        SetStatus(new CaptureStatus(
+        ReportFromCallback(Volatile.Read(ref _generation), new CaptureStatus(
             CaptureState.DeviceLost,
             CaptureFailureKind.DeviceLost,
             Text.Get("The microphone stopped responding. Reconnect it, then press Start.")));

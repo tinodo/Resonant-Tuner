@@ -144,7 +144,20 @@ public sealed partial class PitchMeter : UserControl
         AutomationProperties.SetName(this, Resonant.Core.Localization.Text.Format("Pitch meter: {0}", description));
     }
 
+    // Runs every frame, so it guards inline rather than through a delegate: an exception here would end the process.
     private void OnRendering(object? sender, object e)
+    {
+        try
+        {
+            RenderFrame();
+        }
+        catch (Exception ex) when (AppErrors.IsRecoverable(ex))
+        {
+            AppErrors.Report(ex);
+        }
+    }
+
+    private void RenderFrame()
     {
         var now = _clock.Elapsed;
         var dt = (now - _last).TotalSeconds;

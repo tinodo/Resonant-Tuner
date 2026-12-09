@@ -50,8 +50,8 @@ public sealed partial class SpectrumBackground : UserControl
         IdealLine.Data = new PathGeometry { Figures = new PathFigureCollection { _idealContour } };
         _timer = DispatcherQueue.CreateTimer();
         _timer.Interval = TimeSpan.FromMilliseconds(33);
-        _timer.Tick += (_, _) => Refresh();
-        SizeChanged += (_, _) => UpdateLayoutGeometry();
+        _timer.Tick += (_, _) => AppErrors.Guard(Refresh);
+        SizeChanged += (_, _) => AppErrors.Guard(UpdateLayoutGeometry);
         Loaded += (_, _) =>
         {
             AppCulture.Changed += OnCultureChanged;

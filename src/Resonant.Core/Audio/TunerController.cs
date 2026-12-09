@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Resonant.Core.Localization;
 using Resonant.Core.Dsp;
 using Resonant.Core.Tuning;
@@ -198,10 +199,19 @@ public sealed class TunerController : IAsyncDisposable
     {
         if (_referencePlaying)
         {
-            await _player.StopAsync().ConfigureAwait(false);
+            await StopPlayerQuietlyAsync().ConfigureAwait(false);
         }
 
-        var result = await _player.PlayAsync(target.Hz, outputDeviceId).ConfigureAwait(false);
+        ToneResult result;
+        try
+        {
+            result = await _player.PlayAsync(target.Hz, outputDeviceId).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (RecoverableErrors.IsRecoverable(ex))
+        {
+            result = new ToneResult(false, ex.Message);
+        }
+
         if (!result.Success)
         {
             Volatile.Write(ref _referencePlaying, false);
@@ -221,7 +231,7 @@ public sealed class TunerController : IAsyncDisposable
         await _gate.WaitAsync().ConfigureAwait(false);
         try
         {
-            await _player.StopAsync().ConfigureAwait(false);
+            await StopPlayerQuietlyAsync().ConfigureAwait(false);
             Volatile.Write(ref _referencePlaying, false);
             _referenceTarget = null;
             SetReferenceMessage(null);
@@ -229,6 +239,19 @@ public sealed class TunerController : IAsyncDisposable
         finally
         {
             _gate.Release();
+        }
+    }
+
+    /// <summary>Stopping must always succeed from the caller's point of view: a failing output must not block pausing, switching or closing.</summary>
+    private async Task StopPlayerQuietlyAsync()
+    {
+        try
+        {
+            await _player.StopAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex) when (RecoverableErrors.IsRecoverable(ex))
+        {
+            Debug.WriteLine(ex);
         }
     }
 
@@ -244,7 +267,7 @@ public sealed class TunerController : IAsyncDisposable
         _player.PlaybackFailed -= OnPlaybackFailed;
         _engine.ReadingProduced -= OnReading;
         await StopCoreAsync().ConfigureAwait(false);
-        await _player.StopAsync().ConfigureAwait(false);
+        await StopPlayerQuietlyAsync().ConfigureAwait(false);
         _gate.Dispose();
     }
 
@@ -259,7 +282,16 @@ public sealed class TunerController : IAsyncDisposable
         _session.Reset();
         _ring.Clear();
 
-        var result = await _capture.StartAsync(request, _ring, cancellationToken).ConfigureAwait(false);
+        CaptureStartResult result;
+        try
+        {
+            result = await _capture.StartAsync(request, _ring, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException && RecoverableErrors.IsRecoverable(ex))
+        {
+            result = CaptureStartResult.Failed(CaptureFailureKind.Unknown, Text.Format("The microphone could not be started: {0}", ex.Message));
+        }
+
         if (!result.Success || result.Format is null)
         {
             var state = result.Failure == CaptureFailureKind.DeviceLost ? TunerState.DeviceLost : TunerState.Error;
@@ -301,10 +333,23 @@ public sealed class TunerController : IAsyncDisposable
             catch (OperationCanceledException)
             {
             }
+            catch (Exception ex) when (RecoverableErrors.IsRecoverable(ex))
+            {
+                // The analysis loop already failed on its own; stopping must still release the microphone.
+                Debug.WriteLine(ex);
+            }
         }
 
         cts?.Dispose();
-        await _capture.StopAsync().ConfigureAwait(false);
+        try
+        {
+            await _capture.StopAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex) when (RecoverableErrors.IsRecoverable(ex))
+        {
+            Debug.WriteLine(ex);
+        }
+
         _ring.Clear();
         _session.Reset();
         lock (_stateSync)
@@ -352,21 +397,29 @@ public sealed class TunerController : IAsyncDisposable
 
     private async Task HandleCaptureLostAsync(CaptureStatus status)
     {
-        await _gate.WaitAsync().ConfigureAwait(false);
         try
         {
-            if (_disposed)
+            await _gate.WaitAsync().ConfigureAwait(false);
+            try
             {
-                return;
-            }
+                if (_disposed)
+                {
+                    return;
+                }
 
-            await StopCoreAsync().ConfigureAwait(false);
-            var state = status.State == CaptureState.DeviceLost ? TunerState.DeviceLost : TunerState.Error;
-            SetState(state, status.Message ?? Text.Get("The audio input stopped unexpectedly."), status.Failure);
+                await StopCoreAsync().ConfigureAwait(false);
+                var state = status.State == CaptureState.DeviceLost ? TunerState.DeviceLost : TunerState.Error;
+                SetState(state, status.Message ?? Text.Get("The audio input stopped unexpectedly."), status.Failure);
+            }
+            finally
+            {
+                _gate.Release();
+            }
         }
-        finally
+        catch (Exception ex) when (RecoverableErrors.IsRecoverable(ex))
         {
-            _gate.Release();
+            // Started by a driver callback, possibly while the controller is being disposed; nobody is left to report to.
+            Debug.WriteLine(ex);
         }
     }
 
@@ -382,21 +435,28 @@ public sealed class TunerController : IAsyncDisposable
 
     private async Task HandlePlaybackFailedAsync(string message)
     {
-        await _gate.WaitAsync().ConfigureAwait(false);
         try
         {
-            if (_disposed)
+            await _gate.WaitAsync().ConfigureAwait(false);
+            try
             {
-                return;
-            }
+                if (_disposed)
+                {
+                    return;
+                }
 
-            Volatile.Write(ref _referencePlaying, false);
-            _referenceTarget = null;
-            SetReferenceMessage(Text.Get("Reference tone stopped: ") + message);
+                Volatile.Write(ref _referencePlaying, false);
+                _referenceTarget = null;
+                SetReferenceMessage(Text.Get("Reference tone stopped: ") + message);
+            }
+            finally
+            {
+                _gate.Release();
+            }
         }
-        finally
+        catch (Exception ex) when (RecoverableErrors.IsRecoverable(ex))
         {
-            _gate.Release();
+            Debug.WriteLine(ex);
         }
     }
 
@@ -423,7 +483,23 @@ public sealed class TunerController : IAsyncDisposable
             snapshot = BuildSnapshot();
         }
 
-        SnapshotChanged?.Invoke(this, snapshot);
+        if (SnapshotChanged is not { } handlers)
+        {
+            return;
+        }
+
+        // Called from worker threads: one failing subscriber must neither stop the others nor take down the analysis loop.
+        foreach (var handler in handlers.GetInvocationList())
+        {
+            try
+            {
+                ((EventHandler<TunerSnapshot>)handler)(this, snapshot);
+            }
+            catch (Exception ex) when (RecoverableErrors.IsRecoverable(ex))
+            {
+                Debug.WriteLine(ex);
+            }
+        }
     }
 
     private TunerSnapshot BuildSnapshot() =>

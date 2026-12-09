@@ -17,7 +17,14 @@ public sealed partial class SoundAndDisplayPage : Page
                 OnCultureChanged(null, EventArgs.Empty);
             }
 
-            await ViewModel.RefreshDevicesAsync();
+            try
+            {
+                await ViewModel.RefreshDevicesAsync();
+            }
+            catch (Exception ex) when (AppErrors.IsRecoverable(ex))
+            {
+                AppErrors.Report(ex);
+            }
         };
         Unloaded += (_, _) => AppCulture.Changed -= OnCultureChanged;
     }

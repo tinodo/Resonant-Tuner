@@ -31,18 +31,25 @@ public partial class App : Application
 
         UnhandledException += (_, args) =>
         {
-            Debug.WriteLine(args.Exception.ToString());
-            Console.Error.WriteLine(args.Exception.ToString());
+            Debug.WriteLine(args.Exception?.ToString());
+            Console.Error.WriteLine(args.Exception?.ToString());
             if (Debugger.IsAttached)
             {
                 Debugger.Break();
             }
+
+            // Survivable XAML errors are shown in the message bar and the app carries on. This does not cover async void,
+            // timer ticks or posted work: those end the process on the dispatcher first, so they are guarded where they start
+            // (ContainedSynchronizationContext, AppErrors.Guard, DispatcherQueueDispatcher).
+            args.Handled = AppErrors.TryHandle(args.Exception);
         };
         InitializeComponent();
     }
 
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
+        // Before anything starts an async void method: the context in force then is the one such a method rethrows on.
+        ContainedSynchronizationContext.InstallOnCurrentThread();
         _window = new MainWindow();
         _window.Activate();
     }

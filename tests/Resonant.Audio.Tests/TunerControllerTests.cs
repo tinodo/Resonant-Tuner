@@ -45,6 +45,20 @@ public sealed class TunerControllerTests
         }
     }
 
+    private static async Task WaitUntilAsync(Func<bool> condition)
+    {
+        var deadline = DateTime.UtcNow + Timeout;
+        while (!condition())
+        {
+            if (DateTime.UtcNow > deadline)
+            {
+                throw new TimeoutException("The condition was not met in time.");
+            }
+
+            await Task.Delay(10);
+        }
+    }
+
     [TestMethod]
     public async Task StartingCaptureProducesARealMeasuredReading()
     {
@@ -649,6 +663,102 @@ public sealed class TunerControllerTests
 
             Assert.AreEqual(4, snapshot.Feedback.Target!.StringNumber);
             Assert.IsTrue(snapshot.Feedback.Cents < -400);
+        }
+    }
+
+    [TestMethod]
+    public async Task AnyExceptionFromTheCaptureIsReportedAsAnErrorNotThrown()
+    {
+        var (controller, capture, _) = Create();
+        capture.StartException = new UnauthorizedAccessException("Access is denied.");
+        await using (controller)
+        {
+            await controller.StartAsync(new CaptureRequest());
+
+            Assert.AreEqual(TunerState.Error, controller.Snapshot.State);
+            Assert.AreEqual(CaptureFailureKind.Unknown, controller.Snapshot.Failure);
+            StringAssert.Contains(controller.Snapshot.Message ?? string.Empty, "Access is denied.");
+        }
+    }
+
+    [TestMethod]
+    public async Task PausingAndClosingSucceedWhenTheDevicesFailToStop()
+    {
+        var (controller, capture, player) = Create();
+        capture.StopException = new InvalidOperationException("The device handle is gone.");
+        player.StopException = new InvalidOperationException("The output handle is gone.");
+        await controller.StartAsync(new CaptureRequest());
+        await controller.PlayReferenceAsync(controller.Session.Targets[1], null);
+
+        await controller.StopAsync();
+        await controller.StopReferenceAsync();
+        await controller.DisposeAsync();
+
+        Assert.AreEqual(TunerState.Stopped, controller.Snapshot.State);
+        Assert.IsFalse(controller.IsReferencePlaying);
+    }
+
+    [TestMethod]
+    public async Task AFaultingEstimatorDoesNotEndAnalysisOrBreakStop()
+    {
+        var estimator = new ThrowingEstimator();
+        var controller = new TunerController(new FakeAudioCapture(), new FakeTonePlayer(), new TuningSession(), estimator);
+        controller.ConfigureTuning(TuningPresets.GuitarStandard, TuningSettings.Default);
+        await using (controller)
+        {
+            await controller.StartAsync(new CaptureRequest());
+            await WaitUntilAsync(() => estimator.Calls >= 3);
+
+            await controller.StopAsync();
+
+            Assert.AreEqual(TunerState.Stopped, controller.Snapshot.State);
+        }
+    }
+
+    [TestMethod]
+    public async Task ReadingsExpireWhenTheEstimatorStartsFailingAfterAValidReading()
+    {
+        var controller = new TunerController(new FakeAudioCapture(110.0), new FakeTonePlayer(), new TuningSession(), new FailingAfterEstimator(workingCalls: 40));
+        controller.ConfigureTuning(TuningPresets.GuitarStandard, TuningSettings.Default);
+        await using (controller)
+        {
+            await controller.StartAsync(new CaptureRequest());
+            await WaitForAsync(controller, s => s.Feedback.HasReading && !s.Feedback.IsStale);
+
+            var expired = await WaitForAsync(controller, s => s.Feedback.IsStale || !s.Feedback.HasReading);
+
+            Assert.IsTrue(expired.Feedback.IsStale || !expired.Feedback.HasReading);
+            Assert.IsTrue(controller.Spectrum.IsEmpty);
+        }
+    }
+
+    [TestMethod]
+    public async Task AFailingSubscriberDoesNotStopTheOthersOrTheAnalysis()
+    {
+        var (controller, _, _) = Create();
+        await using (controller)
+        {
+            controller.SnapshotChanged += (_, _) => throw new InvalidOperationException("The UI dispatcher is shutting down.");
+
+            await controller.StartAsync(new CaptureRequest());
+            var snapshot = await WaitForAsync(controller, s => s.Feedback.HasReading);
+
+            Assert.AreEqual(TunerState.Listening, snapshot.State);
+            await controller.StopAsync();
+        }
+    }
+
+    [TestMethod]
+    public async Task AnExceptionFromTheTonePlayerIsReportedAsAMessageNotThrown()
+    {
+        var (controller, _, player) = Create();
+        player.PlayException = new ArgumentOutOfRangeException("frequencyHz");
+        await using (controller)
+        {
+            await controller.PlayReferenceAsync(controller.Session.Targets[1], null);
+
+            Assert.IsFalse(controller.IsReferencePlaying);
+            StringAssert.Contains(controller.Snapshot.ReferenceMessage ?? string.Empty, "frequencyHz");
         }
     }
 }

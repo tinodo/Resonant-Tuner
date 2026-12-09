@@ -54,6 +54,7 @@ public sealed class TunerViewModel : ObservableBase
     private bool _autoString = true;
     private bool _showSpectrum = true;
     private bool _listeningInitialized;
+    private string? _unexpectedMessage;
 
     public TunerViewModel(TunerController controller, SessionState state, AppPreferences prefs, IUiDispatcher ui)
     {
@@ -64,13 +65,13 @@ public sealed class TunerViewModel : ObservableBase
         _snapshot = controller.Snapshot;
         _refreshTimer = DispatcherQueue.GetForCurrentThread().CreateTimer();
         _refreshTimer.Interval = TimeSpan.FromMilliseconds(125);
-        _refreshTimer.Tick += (_, _) =>
+        _refreshTimer.Tick += (_, _) => AppErrors.Guard(() =>
         {
             if (Interlocked.Exchange(ref _pending, null) is { } latest)
             {
                 UpdateFromSnapshot(latest);
             }
-        };
+        });
         _refreshTimer.Start();
 
         ToggleCaptureCommand = new AsyncRelayCommand(_ => ToggleCaptureAsync());
@@ -80,6 +81,7 @@ public sealed class TunerViewModel : ObservableBase
         ToggleCompactCommand = new RelayCommand(_ => _prefs.SetCompactMode(!_prefs.CompactMode));
 
         _controller.SnapshotChanged += OnSnapshotChanged;
+        AppErrors.Reported += OnUnexpectedError;
         _state.Changed += (_, _) => ApplyConfiguration();
         _prefs.Changed += (_, _) =>
         {
@@ -479,12 +481,13 @@ public sealed class TunerViewModel : ObservableBase
 
     private async Task StartAsync()
     {
+        _unexpectedMessage = null;
         try
         {
             _controller.ConfigureTuning(_state.Preset, _state.Settings);
             await _controller.StartAsync(new CaptureRequest(_prefs.InputDeviceId, _prefs.InputChannelIndex));
         }
-        catch (Exception ex) when (ex is InvalidOperationException or System.Runtime.InteropServices.COMException or ObjectDisposedException)
+        catch (Exception ex) when (AppErrors.IsRecoverable(ex))
         {
             SetMessage(Text.Format("The microphone could not be started: {0}", ex.Message), InfoBarSeverity.Error, showPermissionHelp: false);
         }
@@ -504,7 +507,7 @@ public sealed class TunerViewModel : ObservableBase
             _referenceIndex = _controller.Session.ManualTargetIndex ?? _referenceIndex ?? _lastTrackedIndex;
             await _controller.PlayReferenceAsync(ReferenceTarget(), _prefs.OutputDeviceId);
         }
-        catch (Exception exception) when (exception is InvalidOperationException or System.Runtime.InteropServices.COMException)
+        catch (Exception exception) when (AppErrors.IsRecoverable(exception))
         {
             ReportReferenceException(exception);
         }
@@ -517,7 +520,7 @@ public sealed class TunerViewModel : ObservableBase
         {
             await _controller.RetuneReferenceAsync(ReferenceTarget(), _prefs.OutputDeviceId);
         }
-        catch (Exception exception) when (exception is InvalidOperationException or System.Runtime.InteropServices.COMException)
+        catch (Exception exception) when (AppErrors.IsRecoverable(exception))
         {
             ReportReferenceException(exception);
         }
@@ -753,8 +756,22 @@ public sealed class TunerViewModel : ObservableBase
         };
     }
 
+    private void OnUnexpectedError(Exception exception) =>
+        _ui.Post(() =>
+        {
+            _unexpectedMessage = Text.Format("Something went wrong: {0}", exception.Message);
+            SetMessage(_unexpectedMessage, InfoBarSeverity.Error, showPermissionHelp: false);
+        });
+
     private void UpdateMessage(TunerSnapshot s)
     {
+        if (_unexpectedMessage is { } unexpected)
+        {
+            // Kept until the next Start or Retry, so the regular status updates do not wipe it within a fraction of a second.
+            SetMessage(unexpected, InfoBarSeverity.Error, showPermissionHelp: false);
+            return;
+        }
+
         switch (s.State)
         {
             case TunerState.Error:

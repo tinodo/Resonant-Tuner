@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Resonant.Core.Audio;
 using Resonant.Core.Dsp;
 using Resonant.Core.Tuning;
@@ -54,8 +55,21 @@ internal static class AppServices
             return;
         }
 
-        await Controller.DisposeAsync();
-        await Capture.DisposeAsync();
-        await Player.DisposeAsync();
+        // Closing must succeed even when a device has already failed: each step is isolated.
+        await TryAsync(Controller.DisposeAsync().AsTask());
+        await TryAsync(Capture.DisposeAsync().AsTask());
+        await TryAsync(Player.DisposeAsync().AsTask());
+    }
+
+    private static async Task TryAsync(Task step)
+    {
+        try
+        {
+            await step.ConfigureAwait(false);
+        }
+        catch (Exception ex) when (AppErrors.IsRecoverable(ex))
+        {
+            Debug.WriteLine(ex);
+        }
     }
 }

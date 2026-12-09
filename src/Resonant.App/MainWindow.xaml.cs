@@ -1,4 +1,5 @@
 using Resonant.Core.Localization;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
@@ -28,13 +29,9 @@ public sealed partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
-        Root.Language = System.Globalization.CultureInfo.CurrentUICulture.Name;
+        ApplyRootLanguage();
         Title = "resonant tuner";
-        ExtendsContentIntoTitleBar = true;
-        SetTitleBar(DragTitleBar);
-        AppWindow.SetIcon(System.IO.Path.Combine(AppContext.BaseDirectory, "Assets", "Resonant.ico"));
-        AppWindow.TitleBar.ButtonBackgroundColor = Microsoft.UI.Colors.Transparent;
-        AppWindow.TitleBar.ButtonInactiveBackgroundColor = Microsoft.UI.Colors.Transparent;
+        ConfigureChrome();
         Root.ActualThemeChanged += (_, _) => ApplyCaptionTheme();
         Root.SizeChanged += (_, _) => UpdateTitleBarInset();
         Root.PreviewKeyDown += OnTunerKeyDown;
@@ -54,7 +51,52 @@ public sealed partial class MainWindow : Window
     [DllImport("user32.dll")]
     private static extern uint GetDpiForWindow(IntPtr hwnd);
 
+    // Window chrome is cosmetic: a platform that cannot customize it must still get a working tuner.
+    private void ConfigureChrome()
+    {
+        try
+        {
+            AppWindow.SetIcon(System.IO.Path.Combine(AppContext.BaseDirectory, "Assets", "Resonant.ico"));
+            if (AppWindowTitleBar.IsCustomizationSupported())
+            {
+                ExtendsContentIntoTitleBar = true;
+                SetTitleBar(DragTitleBar);
+                AppWindow.TitleBar.ButtonBackgroundColor = Microsoft.UI.Colors.Transparent;
+                AppWindow.TitleBar.ButtonInactiveBackgroundColor = Microsoft.UI.Colors.Transparent;
+            }
+        }
+        catch (Exception ex) when (AppErrors.IsRecoverable(ex))
+        {
+            Debug.WriteLine(ex);
+        }
+    }
+
+    private void ApplyRootLanguage()
+    {
+        try
+        {
+            Root.Language = System.Globalization.CultureInfo.CurrentUICulture.Name;
+        }
+        catch (Exception ex) when (AppErrors.IsRecoverable(ex))
+        {
+            // Not every culture name Windows reports is a valid language tag for XAML; formatting then follows the default.
+            Debug.WriteLine(ex);
+        }
+    }
+
     private async void OnTunerKeyDown(object sender, KeyRoutedEventArgs args)
+    {
+        try
+        {
+            await HandleTunerKeyAsync(args);
+        }
+        catch (Exception ex) when (AppErrors.IsRecoverable(ex))
+        {
+            AppErrors.Report(ex);
+        }
+    }
+
+    private async Task HandleTunerKeyAsync(KeyRoutedEventArgs args)
     {
         if (args.Handled || ContentFrame.Content is not TunerPage page ||
             VisualTreeHelper.GetOpenPopupsForXamlRoot(Root.XamlRoot).Count > 0)
@@ -119,7 +161,7 @@ public sealed partial class MainWindow : Window
 
     private void ApplyLanguage()
     {
-        Root.Language = System.Globalization.CultureInfo.CurrentUICulture.Name;
+        ApplyRootLanguage();
         TunerNavItem.Content = Text.Get("Tuner");
         TuningsNavItem.Content = Text.Get("Tunings");
         SettingsNavItem.Content = Text.Get("Sound & display");
@@ -161,6 +203,11 @@ public sealed partial class MainWindow : Window
 
     private void UpdateTitleBarInset()
     {
+        if (!AppWindowTitleBar.IsCustomizationSupported())
+        {
+            return;
+        }
+
         var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
         var scale = GetDpiForWindow(hwnd) / 96.0;
         CaptionInset.Width = new GridLength(AppWindow.TitleBar.RightInset / Math.Max(1.0, scale));
@@ -179,12 +226,31 @@ public sealed partial class MainWindow : Window
 
     private void ApplyCaptionTheme()
     {
+        if (!AppWindowTitleBar.IsCustomizationSupported())
+        {
+            return;
+        }
+
         var foreground = Root.ActualTheme == ElementTheme.Dark ? Microsoft.UI.Colors.White : Microsoft.UI.Colors.Black;
         AppWindow.TitleBar.ButtonForegroundColor = foreground;
         AppWindow.TitleBar.ButtonInactiveForegroundColor = foreground;
     }
 
     private async void OnSelectionChanged(NavigationView sender, NavigationViewSelectionChangedEventArgs args)
+    {
+        try
+        {
+            await HandleSelectionChangedAsync(sender, args);
+        }
+        catch (Exception ex) when (AppErrors.IsRecoverable(ex))
+        {
+            // For example a second ContentDialog while one is still open.
+            _reverting = false;
+            AppErrors.Report(ex);
+        }
+    }
+
+    private async Task HandleSelectionChangedAsync(NavigationView sender, NavigationViewSelectionChangedEventArgs args)
     {
         if (_reverting || args.SelectedItem is not NavigationViewItem item)
         {
@@ -232,6 +298,13 @@ public sealed partial class MainWindow : Window
         AppCulture.Changed -= OnCultureChanged;
 
         // Release the microphone and output handles deterministically before the process exits.
-        Task.Run(AppServices.ShutdownAsync).Wait(TimeSpan.FromSeconds(2));
+        try
+        {
+            Task.Run(AppServices.ShutdownAsync).Wait(TimeSpan.FromSeconds(2));
+        }
+        catch (Exception ex) when (AppErrors.IsRecoverable(ex))
+        {
+            Debug.WriteLine(ex);
+        }
     }
 }

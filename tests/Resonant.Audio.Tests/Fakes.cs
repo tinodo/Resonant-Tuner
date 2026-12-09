@@ -1,4 +1,5 @@
 using Resonant.Core.Audio;
+using Resonant.Core.Dsp;
 
 namespace Resonant.Audio.Tests;
 
@@ -16,6 +17,12 @@ internal sealed class FakeAudioCapture : IAudioCapture
 
     public CaptureStartResult NextResult { get; set; } = new(true, new AudioFormat(48000, 1));
 
+    /// <summary>When set, <see cref="StartAsync"/> throws it, as a driver or Windows API can.</summary>
+    public Exception? StartException { get; set; }
+
+    /// <summary>When set, <see cref="StopAsync"/> throws it after the capture has stopped.</summary>
+    public Exception? StopException { get; set; }
+
     public int StartCount { get; private set; }
 
     public int StopCount { get; private set; }
@@ -31,6 +38,11 @@ internal sealed class FakeAudioCapture : IAudioCapture
     {
         StartCount++;
         LastRequest = request;
+        if (StartException is { } startException)
+        {
+            throw startException;
+        }
+
         var result = NextResult;
         if (!result.Success)
         {
@@ -54,7 +66,7 @@ internal sealed class FakeAudioCapture : IAudioCapture
     {
         StopCount++;
         Status = new CaptureStatus(CaptureState.Stopped);
-        return Task.CompletedTask;
+        return StopException is { } stopException ? Task.FromException(stopException) : Task.CompletedTask;
     }
 
     public void SimulateDeviceLost()
@@ -71,6 +83,12 @@ internal sealed class FakeTonePlayer : IReferenceTonePlayer
     public bool IsPlaying { get; private set; }
 
     public ToneResult NextResult { get; set; } = new(true);
+
+    /// <summary>When set, <see cref="PlayAsync"/> throws it instead of returning a result.</summary>
+    public Exception? PlayException { get; set; }
+
+    /// <summary>When set, <see cref="StopAsync"/> throws it.</summary>
+    public Exception? StopException { get; set; }
 
     public double? LastFrequency { get; private set; }
 
@@ -90,6 +108,11 @@ internal sealed class FakeTonePlayer : IReferenceTonePlayer
         PlayCount++;
         LastFrequency = frequencyHz;
         LastOutputDeviceId = outputDeviceId;
+        if (PlayException is { } playException)
+        {
+            throw playException;
+        }
+
         if (PlaybackBarrier is { } barrier)
         {
             await barrier.WaitAsync(cancellationToken);
@@ -102,7 +125,7 @@ internal sealed class FakeTonePlayer : IReferenceTonePlayer
     public Task StopAsync()
     {
         IsPlaying = false;
-        return Task.CompletedTask;
+        return StopException is { } stopException ? Task.FromException(stopException) : Task.CompletedTask;
     }
 
     public void SimulateOutputFailure(string message)
@@ -112,4 +135,36 @@ internal sealed class FakeTonePlayer : IReferenceTonePlayer
     }
 
     public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+}
+
+/// <summary>An estimator with a defect: every call throws, as a bug on unusual input would.</summary>
+internal sealed class ThrowingEstimator : IPitchEstimator
+{
+    private int _calls;
+
+    public int Calls => Volatile.Read(ref _calls);
+
+    public PitchEstimate Estimate(ReadOnlySpan<float> samples, int sampleRate, PitchSearchRange range)
+    {
+        Interlocked.Increment(ref _calls);
+        throw new InvalidOperationException("Estimator defect.");
+    }
+}
+
+/// <summary>Works for a number of calls, then develops a defect.</summary>
+internal sealed class FailingAfterEstimator : IPitchEstimator
+{
+    private readonly YinPitchEstimator _inner = new();
+    private readonly int _workingCalls;
+    private int _calls;
+
+    public FailingAfterEstimator(int workingCalls)
+    {
+        _workingCalls = workingCalls;
+    }
+
+    public PitchEstimate Estimate(ReadOnlySpan<float> samples, int sampleRate, PitchSearchRange range) =>
+        Interlocked.Increment(ref _calls) > _workingCalls
+            ? throw new InvalidOperationException("Estimator defect.")
+            : _inner.Estimate(samples, sampleRate, range);
 }

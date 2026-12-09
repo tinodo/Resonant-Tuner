@@ -23,7 +23,15 @@ public sealed partial class TunerPage : Page
                 OnCultureChanged(null, EventArgs.Empty);
             }
 
-            await ViewModel.InitializeListeningAsync();
+            try
+            {
+                await ViewModel.InitializeListeningAsync();
+            }
+            catch (Exception ex) when (AppErrors.IsRecoverable(ex))
+            {
+                // An async lambda has nobody to throw to: an escaping exception would end the app at launch.
+                AppErrors.Report(ex);
+            }
         };
         Unloaded += (_, _) => AppCulture.Changed -= OnCultureChanged;
     }
@@ -46,13 +54,13 @@ public sealed partial class TunerPage : Page
         if (sender is not MenuFlyout menu)
             return;
 
-        PopulateDeviceMenu(menu);
         try
         {
+            PopulateDeviceMenu(menu);
             await Settings.RefreshDevicesAsync();
             PopulateDeviceMenu(menu);
         }
-        catch (Exception exception)
+        catch (Exception exception) when (AppErrors.IsRecoverable(exception))
         {
             System.Diagnostics.Debug.WriteLine(exception);
             AddDeviceStatus(menu, Text.Get("Audio devices could not be listed: ") + exception.Message);
