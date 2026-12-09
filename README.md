@@ -81,6 +81,8 @@ Push a version tag such as `v1.0.1.0` on a commit from `main` to build, test and
 
 Alternatively, run the **Release** workflow from the **Actions** tab on `main` and enter the version without the `v` prefix. Select **Keep the release unpublished for review** to prepare a draft instead. Use a new version for each release; existing releases are never overwritten.
 
+To publish a reviewed draft, choose **Publish release** on the Releases page. That pushes the tag and the workflow runs again on it: it leaves the reviewed files untouched and publishes the package. Running the workflow for a version whose draft already exists fails with a message that says so.
+
 Both paths run the core and audio tests before packaging the self-contained Windows x64 ZIP, unsigned Store MSIX and SHA-256 checksums. Packages are uploaded to a draft first; publication happens only after all assets have uploaded successfully.
 
 Microsoft Store updates are submitted separately: the maintainer uploads a release's MSIX in Partner Center, so the Store version can trail the latest GitHub release.
