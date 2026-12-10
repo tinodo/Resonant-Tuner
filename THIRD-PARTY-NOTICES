@@ -8,8 +8,7 @@ Math.NET Numerics 5.0.0
   Copyright (c) 2002-2022 Math.NET. MIT License (full text below).
   https://numerics.mathdotnet.com/
 
-Windows App SDK (Microsoft.WindowsAppSDK) 2.5.1 and its redistributable
-components
+Windows App SDK (Microsoft.WindowsAppSDK) and its redistributable components
   Copyright (c) Microsoft Corporation. Distributed under the Microsoft Software
   License Terms included with the NuGet package.
   https://learn.microsoft.com/windows/apps/windows-app-sdk/
