@@ -29,7 +29,9 @@ public sealed record TuningPreset(
     public int StringCount => Strings.Count;
 
     /// <summary>Only guitar presets honour the capo setting.</summary>
-    public bool SupportsCapo => Instrument == InstrumentKind.Guitar;
+    public bool SupportsCapo => InstrumentSupportsCapo(Instrument);
+
+    public static bool InstrumentSupportsCapo(InstrumentKind instrument) => instrument == InstrumentKind.Guitar;
 
     public string LocalizedName => IsCustom ? Name : Text.Get(Name);
 

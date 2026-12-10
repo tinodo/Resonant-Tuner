@@ -54,6 +54,12 @@ public static class CustomTuningValidator
                 continue;
             }
 
+            if (!StaysMeasurable(note, instrument))
+            {
+                errors.Add(Text.Format("{0} can fall outside the {1:0}\u2013{2:0} Hz range this tuner can measure when the reference pitch (A4) or capo changes.", token, NoteMath.MinSupportedHz, NoteMath.MaxSupportedHz));
+                continue;
+            }
+
             notes.Add(note);
         }
 
@@ -79,5 +85,14 @@ public static class CustomTuningValidator
             "Custom tuning \u00B7 this session only",
             IsCustom: true);
         return new CustomTuningResult(preset, errors);
+    }
+
+    // A note must stay measurable at every reference pitch and, where the instrument has a capo, at every capo position.
+    private static bool StaysMeasurable(Note note, InstrumentKind instrument)
+    {
+        var capo = TuningPreset.InstrumentSupportsCapo(instrument) ? TuningSettings.MaxCapoSemitones : 0;
+        var lowest = NoteMath.FrequencyFromMidi(note.Midi, NoteMath.MinA4Hz);
+        var highest = NoteMath.FrequencyFromMidi(note.Midi + capo, NoteMath.MaxA4Hz);
+        return lowest >= NoteMath.MinSupportedHz && highest <= NoteMath.MaxSupportedHz;
     }
 }
