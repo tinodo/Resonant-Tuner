@@ -23,6 +23,9 @@ internal sealed class FakeAudioCapture : IAudioCapture
     /// <summary>When set, <see cref="StopAsync"/> throws it after the capture has stopped.</summary>
     public Exception? StopException { get; set; }
 
+    /// <summary>When set, <see cref="StartAsync"/> waits for it before it returns, as a slow driver does.</summary>
+    public Task? StartBarrier { get; set; }
+
     public int StartCount { get; private set; }
 
     public int StopCount { get; private set; }
@@ -34,7 +37,7 @@ internal sealed class FakeAudioCapture : IAudioCapture
     public Task<IReadOnlyList<AudioDeviceInfo>> GetInputDevicesAsync(CancellationToken cancellationToken = default) =>
         Task.FromResult<IReadOnlyList<AudioDeviceInfo>>([new AudioDeviceInfo("default", "Default input", true)]);
 
-    public Task<CaptureStartResult> StartAsync(CaptureRequest request, ISampleSink sink, CancellationToken cancellationToken = default)
+    public async Task<CaptureStartResult> StartAsync(CaptureRequest request, ISampleSink sink, CancellationToken cancellationToken = default)
     {
         StartCount++;
         LastRequest = request;
@@ -43,11 +46,16 @@ internal sealed class FakeAudioCapture : IAudioCapture
             throw startException;
         }
 
+        if (StartBarrier is { } barrier)
+        {
+            await barrier.WaitAsync(cancellationToken);
+        }
+
         var result = NextResult;
         if (!result.Success)
         {
             Status = new CaptureStatus(CaptureState.Error, result.Failure, result.Message);
-            return Task.FromResult(result);
+            return result;
         }
 
         var rate = result.Format!.SampleRate;
@@ -59,7 +67,7 @@ internal sealed class FakeAudioCapture : IAudioCapture
 
         sink.Write(samples);
         Status = new CaptureStatus(CaptureState.Running);
-        return Task.FromResult(result);
+        return result;
     }
 
     public Task StopAsync()

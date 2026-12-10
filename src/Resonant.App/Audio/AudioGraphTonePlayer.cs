@@ -20,21 +20,13 @@ public sealed class AudioGraphTonePlayer : IReferenceTonePlayer
 {
     private static readonly TimeSpan ReleaseWait = TimeSpan.FromMilliseconds(80);
 
+    // Never disposed: a waiter or a releaser racing a disposal would fail or hang. Disposal is the _disposed flag, set under the lock.
     private readonly SemaphoreSlim _lifecycle = new(1, 1);
 
-    private AudioGraph? _graph;
-    private AudioFrameInputNode? _input;
-    private AudioDeviceOutputNode? _output;
-    private ReferenceToneSynth? _synth;
-    private ReferenceToneSynth[] _harmonics = [];
-    private int _channels = 1;
-    private float[] _mono = new float[2048];
-    private float[] _harmonicSamples = new float[2048];
-    private int _renderedSamples;
-    private int _failureReported;
-    private bool _disposed;
+    private ToneSession? _session;
+    private volatile bool _disposed;
 
-    public bool IsPlaying => _graph is not null;
+    public bool IsPlaying => Volatile.Read(ref _session) is not null;
 
     public event EventHandler<string>? PlaybackFailed;
 
@@ -93,9 +85,9 @@ public sealed class AudioGraphTonePlayer : IReferenceTonePlayer
             var input = graph.CreateFrameInputNode(format);
             input.AddOutgoingConnection(outputResult.DeviceOutputNode);
 
-            _channels = Math.Max(1, (int)format.ChannelCount);
-            _synth = new ReferenceToneSynth((int)format.SampleRate, frequencyHz, volume: 0.20);
+            var channels = Math.Max(1, (int)format.ChannelCount);
             var sampleRate = (int)format.SampleRate;
+            var synth = new ReferenceToneSynth(sampleRate, frequencyHz, volume: 0.20);
             var overtones = new List<ReferenceToneSynth>();
             for (var harmonic = 2; harmonic <= ReferenceSpectrum.HarmonicCount; harmonic++)
             {
@@ -107,27 +99,23 @@ public sealed class AudioGraphTonePlayer : IReferenceTonePlayer
                 overtones.Add(new ReferenceToneSynth(sampleRate, frequencyHz * harmonic, volume: 0.20 * ReferenceSpectrum.HarmonicWeight(harmonic)));
             }
 
-            _harmonics = [.. overtones];
-            _renderedSamples = 0;
-            _failureReported = 0;
-            _graph = graph;
-            _input = input;
-            _output = outputResult.DeviceOutputNode;
+            var session = new ToneSession(this, graph, input, outputResult.DeviceOutputNode, synth, [.. overtones], channels);
+            Volatile.Write(ref _session, session);
 
-            input.QuantumStarted += OnInputQuantumStarted;
+            input.QuantumStarted += session.OnQuantumStarted;
             input.AudioFrameCompleted += OnAudioFrameCompleted;
-            graph.UnrecoverableErrorOccurred += OnUnrecoverableError;
-            _output.Start();
+            graph.UnrecoverableErrorOccurred += session.OnUnrecoverableError;
+            session.Output.Start();
             input.Start();
             graph.Start();
-            _ = VerifyPlaybackAsync(graph);
+            _ = VerifyPlaybackAsync(session);
             return new ToneResult(true);
         }
         catch (Exception ex) when (ex is not (OperationCanceledException or ObjectDisposedException) && RecoverableErrors.IsRecoverable(ex))
         {
             // Output devices fail in many ways (a bad frequency, a device that vanished, missing media components). Report
             // it as a failed result and release whatever was built so far.
-            if (graph is not null && !ReferenceEquals(graph, _graph))
+            if (graph is not null && !ReferenceEquals(graph, Volatile.Read(ref _session)?.Graph))
             {
                 DisposeQuietly(graph);
             }
@@ -146,17 +134,7 @@ public sealed class AudioGraphTonePlayer : IReferenceTonePlayer
         await _lifecycle.WaitAsync().ConfigureAwait(false);
         try
         {
-            if (_synth is { } synth)
-            {
-                synth.BeginRelease();
-                foreach (var overtone in _harmonics)
-                {
-                    overtone.BeginRelease();
-                }
-                await Task.Delay(ReleaseWait).ConfigureAwait(false);
-            }
-
-            StopCore();
+            await StopLockedAsync().ConfigureAwait(false);
         }
         finally
         {
@@ -166,39 +144,51 @@ public sealed class AudioGraphTonePlayer : IReferenceTonePlayer
 
     public async ValueTask DisposeAsync()
     {
-        if (_disposed)
+        await _lifecycle.WaitAsync().ConfigureAwait(false);
+        try
         {
-            return;
+            if (_disposed)
+            {
+                return;
+            }
+
+            // Set under the lock: a play that was already waiting for it then fails instead of building a graph nobody stops.
+            _disposed = true;
+            await StopLockedAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            _lifecycle.Release();
+        }
+    }
+
+    /// <summary>Fades the tone out, then releases the graph. The caller holds the lifecycle lock.</summary>
+    private async Task StopLockedAsync()
+    {
+        if (Volatile.Read(ref _session) is { } session)
+        {
+            session.BeginRelease();
+            await Task.Delay(ReleaseWait).ConfigureAwait(false);
         }
 
-        await StopAsync().ConfigureAwait(false);
-        _disposed = true;
-        _lifecycle.Dispose();
+        StopCore();
     }
 
     private void StopCore()
     {
-        var graph = _graph;
-        var input = _input;
-        _graph = null;
-        _input = null;
-        _output = null;
-        _synth = null;
-        _harmonics = [];
-        if (graph is null)
+        // Callbacks that are still in flight, or queued, belong to a session that is no longer current and are ignored.
+        var session = Interlocked.Exchange(ref _session, null);
+        if (session is null)
         {
             return;
         }
 
+        var graph = session.Graph;
         try
         {
-            if (input is not null)
-            {
-                input.QuantumStarted -= OnInputQuantumStarted;
-                input.AudioFrameCompleted -= OnAudioFrameCompleted;
-            }
-
-            graph.UnrecoverableErrorOccurred -= OnUnrecoverableError;
+            session.Input.QuantumStarted -= session.OnQuantumStarted;
+            session.Input.AudioFrameCompleted -= OnAudioFrameCompleted;
+            graph.UnrecoverableErrorOccurred -= session.OnUnrecoverableError;
             graph.Stop();
         }
         catch (Exception ex) when (RecoverableErrors.IsRecoverable(ex))
@@ -224,85 +214,7 @@ public sealed class AudioGraphTonePlayer : IReferenceTonePlayer
         }
     }
 
-    private void OnInputQuantumStarted(AudioFrameInputNode sender, FrameInputNodeQuantumStartedEventArgs args)
-    {
-        if (!ReferenceEquals(sender, _input) || _graph is null)
-        {
-            return;
-        }
-        var graph = _graph;
-        try
-        {
-            FillInputQuantum(sender, args);
-        }
-        catch (Exception exception) when (RecoverableErrors.IsRecoverable(exception))
-        {
-            if (graph is not null)
-            {
-                ReportPlaybackFailure(graph, Text.Format("Audio rendering failed: {0}", exception.Message));
-            }
-        }
-    }
-
-    private unsafe void FillInputQuantum(AudioFrameInputNode sender, FrameInputNodeQuantumStartedEventArgs args)
-    {
-        var synth = _synth;
-        var needed = args.RequiredSamples;
-        if (synth is null || needed <= 0)
-        {
-            return;
-        }
-
-        if (_mono.Length < needed)
-        {
-            _mono = new float[needed];
-            _harmonicSamples = new float[needed];
-        }
-
-        synth.Render(_mono.AsSpan(0, needed));
-        foreach (var overtone in _harmonics)
-        {
-            overtone.Render(_harmonicSamples.AsSpan(0, needed));
-            for (var sample = 0; sample < needed; sample++)
-            {
-                _mono[sample] += _harmonicSamples[sample];
-            }
-        }
-
-        var channels = _channels;
-        var byteCount = (uint)(needed * channels * sizeof(float));
-        var frame = new AudioFrame(byteCount);
-        try
-        {
-            using (var buffer = frame.LockBuffer(AudioBufferAccessMode.Write))
-            using (var reference = buffer.CreateReference())
-            {
-                reference.As<IMemoryBufferByteAccess>().GetBuffer(out var data, out var capacity);
-                if (data == null || capacity < byteCount)
-                {
-                    throw new InvalidOperationException(Text.Get("Windows returned an incomplete output buffer."));
-                }
-                var floats = new Span<float>(data, (int)(capacity / sizeof(float)));
-                for (var i = 0; i < needed; i++)
-                {
-                    for (var c = 0; c < channels; c++)
-                    {
-                        floats[(i * channels) + c] = _mono[i];
-                    }
-                }
-
-                buffer.Length = byteCount;
-            }
-
-            sender.AddFrame(frame);
-            Interlocked.Add(ref _renderedSamples, needed);
-        }
-        catch
-        {
-            frame.Dispose();
-            throw;
-        }
-    }
+    private bool IsCurrent(ToneSession session) => ReferenceEquals(Volatile.Read(ref _session), session);
 
     private static void OnAudioFrameCompleted(AudioFrameInputNode sender, AudioFrameCompletedEventArgs args)
     {
@@ -317,29 +229,22 @@ public sealed class AudioGraphTonePlayer : IReferenceTonePlayer
         }
     }
 
-    private async Task VerifyPlaybackAsync(AudioGraph graph)
+    private async Task VerifyPlaybackAsync(ToneSession session)
     {
         await Task.Delay(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
-        if (ReferenceEquals(graph, _graph) && Volatile.Read(ref _renderedSamples) == 0)
+        if (IsCurrent(session) && session.RenderedSamples == 0)
         {
-            ReportPlaybackFailure(graph, Text.Get("The output device did not request any audio. Select another output in Sound & display."));
+            ReportPlaybackFailure(session, Text.Get("The output device did not request any audio. Select another output in Sound & display."));
         }
     }
 
-    private void OnUnrecoverableError(AudioGraph sender, AudioGraphUnrecoverableErrorOccurredEventArgs args)
+    private void ReportPlaybackFailure(ToneSession session, string message)
     {
-        if (_graph is { } graph)
-        {
-            ReportPlaybackFailure(graph, Text.Format("The output device stopped responding ({0}).", args.Error));
-        }
-    }
-
-    private void ReportPlaybackFailure(AudioGraph graph, string message)
-    {
-        if (_disposed || !ReferenceEquals(graph, _graph) || Interlocked.Exchange(ref _failureReported, 1) != 0)
+        if (_disposed || !IsCurrent(session) || !session.TryMarkFailureReported())
         {
             return;
         }
+
         _ = Task.Run(async () =>
         {
             try
@@ -347,10 +252,11 @@ public sealed class AudioGraphTonePlayer : IReferenceTonePlayer
                 await _lifecycle.WaitAsync().ConfigureAwait(false);
                 try
                 {
-                    if (!ReferenceEquals(graph, _graph))
+                    if (!IsCurrent(session))
                     {
                         return;
                     }
+
                     StopCore();
                 }
                 finally
@@ -366,5 +272,138 @@ public sealed class AudioGraphTonePlayer : IReferenceTonePlayer
                 Debug.WriteLine(ex);
             }
         });
+    }
+
+    /// <summary>
+    /// Everything one started graph owns, with its own callbacks. A callback acts only while its own session is the current
+    /// one, so a callback of a stopped graph that is still in flight can never fail or render into a later session.
+    /// </summary>
+    private sealed class ToneSession
+    {
+        private readonly AudioGraphTonePlayer _owner;
+        private readonly ReferenceToneSynth _synth;
+        private readonly ReferenceToneSynth[] _harmonics;
+        private readonly int _channels;
+        private float[] _mono = new float[2048];
+        private float[] _harmonicSamples = new float[2048];
+        private int _renderedSamples;
+        private int _failureReported;
+
+        public ToneSession(
+            AudioGraphTonePlayer owner,
+            AudioGraph graph,
+            AudioFrameInputNode input,
+            AudioDeviceOutputNode output,
+            ReferenceToneSynth synth,
+            ReferenceToneSynth[] harmonics,
+            int channels)
+        {
+            _owner = owner;
+            Graph = graph;
+            Input = input;
+            Output = output;
+            _synth = synth;
+            _harmonics = harmonics;
+            _channels = channels;
+        }
+
+        public AudioGraph Graph { get; }
+
+        public AudioFrameInputNode Input { get; }
+
+        public AudioDeviceOutputNode Output { get; }
+
+        public int RenderedSamples => Volatile.Read(ref _renderedSamples);
+
+        public bool TryMarkFailureReported() => Interlocked.Exchange(ref _failureReported, 1) == 0;
+
+        public void BeginRelease()
+        {
+            _synth.BeginRelease();
+            foreach (var overtone in _harmonics)
+            {
+                overtone.BeginRelease();
+            }
+        }
+
+        public void OnQuantumStarted(AudioFrameInputNode sender, FrameInputNodeQuantumStartedEventArgs args)
+        {
+            if (!_owner.IsCurrent(this))
+            {
+                return;
+            }
+
+            try
+            {
+                FillInputQuantum(args);
+            }
+            catch (Exception exception) when (RecoverableErrors.IsRecoverable(exception))
+            {
+                _owner.ReportPlaybackFailure(this, Text.Format("Audio rendering failed: {0}", exception.Message));
+            }
+        }
+
+        public void OnUnrecoverableError(AudioGraph sender, AudioGraphUnrecoverableErrorOccurredEventArgs args) =>
+            _owner.ReportPlaybackFailure(this, Text.Format("The output device stopped responding ({0}).", args.Error));
+
+        private unsafe void FillInputQuantum(FrameInputNodeQuantumStartedEventArgs args)
+        {
+            var needed = args.RequiredSamples;
+            if (needed <= 0)
+            {
+                return;
+            }
+
+            if (_mono.Length < needed)
+            {
+                _mono = new float[needed];
+                _harmonicSamples = new float[needed];
+            }
+
+            _synth.Render(_mono.AsSpan(0, needed));
+            foreach (var overtone in _harmonics)
+            {
+                overtone.Render(_harmonicSamples.AsSpan(0, needed));
+                for (var sample = 0; sample < needed; sample++)
+                {
+                    _mono[sample] += _harmonicSamples[sample];
+                }
+            }
+
+            var channels = _channels;
+            var byteCount = (uint)(needed * channels * sizeof(float));
+            var frame = new AudioFrame(byteCount);
+            try
+            {
+                using (var buffer = frame.LockBuffer(AudioBufferAccessMode.Write))
+                using (var reference = buffer.CreateReference())
+                {
+                    reference.As<IMemoryBufferByteAccess>().GetBuffer(out var data, out var capacity);
+                    if (data == null || capacity < byteCount)
+                    {
+                        throw new InvalidOperationException(Text.Get("Windows returned an incomplete output buffer."));
+                    }
+
+                    var floats = new Span<float>(data, (int)(capacity / sizeof(float)));
+                    for (var i = 0; i < needed; i++)
+                    {
+                        for (var c = 0; c < channels; c++)
+                        {
+                            floats[(i * channels) + c] = _mono[i];
+                        }
+                    }
+
+                    buffer.Length = byteCount;
+                }
+
+                Input.AddFrame(frame);
+                Interlocked.Add(ref _renderedSamples, needed);
+            }
+            catch
+            {
+                frame.Dispose();
+                throw;
+            }
+        }
     }
 }
