@@ -19,6 +19,9 @@ public sealed class AudioGraphCapture : IAudioCapture
 {
     private const int MinSampleRate = 32000;
 
+    // A sample write is a short copy; this only bounds the wait when a callback is stuck.
+    private static readonly TimeSpan SinkDrainTimeout = TimeSpan.FromMilliseconds(500);
+
     // Never disposed: a waiter or a releaser racing a disposal would fail or hang. Disposal is the _disposed flag, set under the lock.
     private readonly SemaphoreSlim _lifecycle = new(1, 1);
     private readonly object _statusSync = new();
@@ -141,7 +144,7 @@ public sealed class AudioGraphCapture : IAudioCapture
             graph.UnrecoverableErrorOccurred += session.OnUnrecoverableError;
             if (usingDefaultDevice)
             {
-                MediaDevice.DefaultAudioCaptureDeviceChanged += OnDefaultCaptureDeviceChanged;
+                MediaDevice.DefaultAudioCaptureDeviceChanged += session.OnDefaultCaptureDeviceChanged;
             }
 
             graph.Start();
@@ -211,8 +214,6 @@ public sealed class AudioGraphCapture : IAudioCapture
 
     private void StopCore()
     {
-        MediaDevice.DefaultAudioCaptureDeviceChanged -= OnDefaultCaptureDeviceChanged;
-
         // Callbacks that are still in flight, or queued, belong to a session that is no longer current and are ignored.
         var session = Interlocked.Exchange(ref _session, null);
         if (session is null)
@@ -223,6 +224,7 @@ public sealed class AudioGraphCapture : IAudioCapture
         var graph = session.Graph;
         try
         {
+            MediaDevice.DefaultAudioCaptureDeviceChanged -= session.OnDefaultCaptureDeviceChanged;
             graph.QuantumStarted -= session.OnQuantumStarted;
             graph.UnrecoverableErrorOccurred -= session.OnUnrecoverableError;
             graph.Stop();
@@ -234,6 +236,8 @@ public sealed class AudioGraphCapture : IAudioCapture
         }
         finally
         {
+            // A sample write that is already running must finish before the caller clears or reuses the shared sink.
+            session.CloseSink();
             DisposeQuietly(graph);
         }
     }
@@ -308,17 +312,6 @@ public sealed class AudioGraphCapture : IAudioCapture
             }
         });
 
-    private void OnDefaultCaptureDeviceChanged(object sender, DefaultAudioCaptureDeviceChangedEventArgs args)
-    {
-        if (Volatile.Read(ref _session) is { UsingDefaultDevice: true } session && args.Role == AudioDeviceRole.Default && Status.State == CaptureState.Running)
-        {
-            ReportFromCallback(session, new CaptureStatus(
-                CaptureState.DeviceLost,
-                CaptureFailureKind.DeviceLost,
-                Text.Get("The default microphone changed. Press Start to listen on the new device.")));
-        }
-    }
-
     /// <summary>
     /// Everything one started graph owns, with its own callbacks. A callback acts only while its own session is the current
     /// one, so a callback of a stopped graph that is still in flight can never feed, fail or stop a later session.
@@ -326,15 +319,16 @@ public sealed class AudioGraphCapture : IAudioCapture
     private sealed class CaptureSession
     {
         private readonly AudioGraphCapture _owner;
+        private readonly SampleSinkGate _sink;
         private float[] _mono = new float[4096];
         private int _failed;
 
         public CaptureSession(AudioGraphCapture owner, AudioGraph graph, AudioFrameOutputNode output, ISampleSink sink, int channels, int channelIndex, bool usingDefaultDevice)
         {
             _owner = owner;
+            _sink = new SampleSinkGate(sink);
             Graph = graph;
             Output = output;
-            Sink = sink;
             Channels = channels;
             ChannelIndex = channelIndex;
             UsingDefaultDevice = usingDefaultDevice;
@@ -346,11 +340,31 @@ public sealed class AudioGraphCapture : IAudioCapture
 
         private AudioFrameOutputNode Output { get; }
 
-        private ISampleSink Sink { get; }
-
         private int Channels { get; }
 
         private int ChannelIndex { get; }
+
+        /// <summary>Ends this session's access to the shared sink and waits for a write that is already running.</summary>
+        public void CloseSink()
+        {
+            if (!_sink.Close(SinkDrainTimeout))
+            {
+                Debug.WriteLine("A capture callback did not finish its sample write in time.");
+            }
+        }
+
+        // Owned by the session rather than the capture: a notification that was queued for an earlier subscription
+        // can only ever report that earlier session, which the lifecycle check then discards.
+        public void OnDefaultCaptureDeviceChanged(object sender, DefaultAudioCaptureDeviceChangedEventArgs args)
+        {
+            if (UsingDefaultDevice && args.Role == AudioDeviceRole.Default)
+            {
+                _owner.ReportFromCallback(this, new CaptureStatus(
+                    CaptureState.DeviceLost,
+                    CaptureFailureKind.DeviceLost,
+                    Text.Get("The default microphone changed. Press Start to listen on the new device.")));
+            }
+        }
 
         public void OnQuantumStarted(AudioGraph sender, object args)
         {
@@ -413,11 +427,8 @@ public sealed class AudioGraphCapture : IAudioCapture
                 mono[i] = interleaved[(i * channels) + channel];
             }
 
-            // The session can end while this callback runs; its samples must not reach the shared sink afterwards.
-            if (_owner.IsCurrent(this))
-            {
-                Sink.Write(mono.AsSpan(0, frames));
-            }
+            // The gate refuses the samples once the session was closed; the closer waits for a write that is already running.
+            _sink.TryWrite(mono.AsSpan(0, frames));
         }
     }
 }

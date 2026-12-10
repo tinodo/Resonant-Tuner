@@ -853,4 +853,21 @@ public sealed class TunerControllerTests
             Assert.IsNull(controller.Snapshot.ReferenceMessage);
         }
     }
+
+    [TestMethod]
+    public async Task AToneFailureThatArrivesAfterTheUserStoppedTheToneIsIgnored()
+    {
+        var (controller, _, player) = Create();
+        await using (controller)
+        {
+            await controller.PlayReferenceAsync(controller.Session.Targets[0], null);
+            await controller.StopReferenceAsync();
+
+            player.SimulateOutputFailure("The output was unplugged just before the stop.");
+            await Task.Delay(150);
+
+            Assert.IsFalse(controller.IsReferencePlaying);
+            Assert.IsNull(controller.Snapshot.ReferenceMessage);
+        }
+    }
 }

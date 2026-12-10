@@ -461,9 +461,9 @@ public sealed class TunerController : IAsyncDisposable
             await _gate.WaitAsync().ConfigureAwait(false);
             try
             {
-                // The notification can be stale once the gate is free: a newer tone plays, or the user stopped or switched the
-                // tone since it was raised.
-                if (_disposed || version != Volatile.Read(ref _referenceVersion) || _player.IsPlaying)
+                // The notification can be stale once the gate is free: the tone was stopped (nothing plays any more), switched
+                // or replaced (a newer tone plays) since it was raised, and a failure of the old tone must not touch the state.
+                if (_disposed || !_referencePlaying || version != Volatile.Read(ref _referenceVersion) || _player.IsPlaying)
                 {
                     return;
                 }
