@@ -16,22 +16,28 @@ public sealed class SampleSinkGateTests
         public void Write(ReadOnlySpan<float> monoSamples) => Interlocked.Increment(ref _calls);
     }
 
-    /// <summary>A sink whose write stays in progress until the test releases it.</summary>
+    /// <summary>A sink whose first write stays in progress until the test releases it; later writes return at once.</summary>
     private sealed class BlockingSink : ISampleSink
     {
-        private int _finished;
+        private int _entered;
+        private int _firstFinished;
 
-        public ManualResetEventSlim Entered { get; } = new();
+        public ManualResetEventSlim FirstEntered { get; } = new();
 
         public ManualResetEventSlim Release { get; } = new();
 
-        public int Finished => Volatile.Read(ref _finished);
+        public bool FirstFinished => Volatile.Read(ref _firstFinished) != 0;
 
         public void Write(ReadOnlySpan<float> monoSamples)
         {
-            Entered.Set();
+            if (Interlocked.Exchange(ref _entered, 1) != 0)
+            {
+                return;
+            }
+
+            FirstEntered.Set();
             Release.Wait();
-            Interlocked.Increment(ref _finished);
+            Volatile.Write(ref _firstFinished, 1);
         }
     }
 
@@ -53,21 +59,30 @@ public sealed class SampleSinkGateTests
     {
         var sink = new BlockingSink();
         var gate = new SampleSinkGate(sink);
+        var probe = new float[4];
         var write = Task.Run(() => gate.TryWrite(new float[4]));
-        Assert.IsTrue(sink.Entered.Wait(Timeout));
+        try
+        {
+            Assert.IsTrue(sink.FirstEntered.Wait(Timeout));
 
-        var close = Task.Run(() => gate.Close(Timeout));
-        await Task.Delay(150);
+            var close = Task.Run(() => gate.Close(Timeout));
+            // A probe that gets in before Close has set its flag returns at once; the loop ends when the gate refuses writes.
+            Assert.IsTrue(SpinWait.SpinUntil(() => !gate.TryWrite(probe), Timeout), "The gate never refused a write after Close was called.");
+            await Task.Delay(100);
 
-        Assert.IsFalse(close.IsCompleted, "Close returned while a write was still running.");
-        Assert.IsFalse(gate.TryWrite(new float[4]), "A write was admitted after the gate was closed.");
-        Assert.AreEqual(0, sink.Finished);
+            Assert.IsFalse(close.IsCompleted, "Close returned while a write was still running.");
+            Assert.IsFalse(sink.FirstFinished);
 
-        sink.Release.Set();
+            sink.Release.Set();
 
-        Assert.IsTrue(await close.WaitAsync(Timeout));
-        Assert.IsTrue(await write.WaitAsync(Timeout));
-        Assert.AreEqual(1, sink.Finished);
+            Assert.IsTrue(await close.WaitAsync(Timeout));
+            Assert.IsTrue(await write.WaitAsync(Timeout));
+            Assert.IsTrue(sink.FirstFinished);
+        }
+        finally
+        {
+            sink.Release.Set();
+        }
     }
 
     [TestMethod]
@@ -76,11 +91,17 @@ public sealed class SampleSinkGateTests
         var sink = new BlockingSink();
         var gate = new SampleSinkGate(sink);
         var write = Task.Run(() => gate.TryWrite(new float[4]));
-        Assert.IsTrue(sink.Entered.Wait(Timeout));
+        try
+        {
+            Assert.IsTrue(sink.FirstEntered.Wait(Timeout));
 
-        Assert.IsFalse(gate.Close(TimeSpan.FromMilliseconds(50)));
+            Assert.IsFalse(gate.Close(TimeSpan.FromMilliseconds(50)));
+        }
+        finally
+        {
+            sink.Release.Set();
+        }
 
-        sink.Release.Set();
         await write.WaitAsync(Timeout);
     }
 
@@ -89,19 +110,27 @@ public sealed class SampleSinkGateTests
     {
         var sink = new RecordingSink();
         var gate = new SampleSinkGate(sink);
+        using var stop = new CancellationTokenSource();
         var producers = Enumerable.Range(0, 4).Select(_ => Task.Run(() =>
         {
             var samples = new float[64];
-            while (gate.TryWrite(samples))
+            while (!stop.IsCancellationRequested && gate.TryWrite(samples))
             {
             }
         })).ToArray();
-        Assert.IsTrue(SpinWait.SpinUntil(() => sink.Calls > 1000, Timeout));
+        try
+        {
+            Assert.IsTrue(SpinWait.SpinUntil(() => sink.Calls > 1000, Timeout));
 
-        Assert.IsTrue(gate.Close(Timeout));
-        var atClose = sink.Calls;
+            Assert.IsTrue(gate.Close(Timeout));
+            var atClose = sink.Calls;
 
-        await Task.WhenAll(producers).WaitAsync(Timeout);
-        Assert.AreEqual(atClose, sink.Calls, "A write reached the sink after Close had returned.");
+            await Task.WhenAll(producers).WaitAsync(Timeout);
+            Assert.AreEqual(atClose, sink.Calls, "A write reached the sink after Close had returned.");
+        }
+        finally
+        {
+            await stop.CancelAsync();
+        }
     }
 }

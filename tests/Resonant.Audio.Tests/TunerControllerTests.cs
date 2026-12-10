@@ -768,44 +768,51 @@ public sealed class TunerControllerTests
         var (controller, capture, _) = Create();
         var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         capture.StartBarrier = release.Task;
+        try
+        {
+            var start = controller.StartAsync(new CaptureRequest());
+            await WaitUntilAsync(() => capture.StartCount == 1);
+            var dispose = controller.DisposeAsync().AsTask();
+            release.SetResult(true);
 
-        var start = controller.StartAsync(new CaptureRequest());
-        await WaitUntilAsync(() => capture.StartCount == 1);
-        var dispose = controller.DisposeAsync().AsTask();
-        release.SetResult(true);
-
-        await Task.WhenAll(start, dispose).WaitAsync(Timeout);
+            await Task.WhenAll(start, dispose).WaitAsync(Timeout);
+        }
+        finally
+        {
+            release.TrySetResult(true);
+        }
 
         Assert.AreEqual(CaptureState.Stopped, capture.Status.State);
         Assert.AreEqual(TunerState.Stopped, controller.Snapshot.State);
-        await Assert.ThrowsAsync<ObjectDisposedException>(() => controller.StartAsync(new CaptureRequest()));
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => controller.StartAsync(new CaptureRequest()).WaitAsync(Timeout));
         Assert.AreEqual(1, capture.StartCount);
     }
 
     [TestMethod]
-    public async Task OperationsQueuedBehindADisposalCompleteInsteadOfWaitingForever()
+    public async Task AnOperationQueuedBehindADisposalIsRefusedInsteadOfWaitingForever()
     {
         var (controller, capture, _) = Create();
         var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         capture.StartBarrier = release.Task;
-
-        var start = controller.StartAsync(new CaptureRequest());
-        await WaitUntilAsync(() => capture.StartCount == 1);
-        var queued = controller.ChangeInputAsync(new CaptureRequest("usb-input", 0));
-        var dispose = controller.DisposeAsync().AsTask();
-        release.SetResult(true);
-
-        await Task.WhenAll(start, dispose).WaitAsync(Timeout);
         try
         {
-            await queued.WaitAsync(Timeout);
+            var start = controller.StartAsync(new CaptureRequest());
+            await WaitUntilAsync(() => capture.StartCount == 1);
+            // The start holds the gate: the disposal queues for it first and the input change behind the disposal.
+            var dispose = controller.DisposeAsync().AsTask();
+            var queued = controller.ChangeInputAsync(new CaptureRequest("usb-input", 0));
+            release.SetResult(true);
+
+            await Task.WhenAll(start, dispose).WaitAsync(Timeout);
+            await Assert.ThrowsAsync<ObjectDisposedException>(() => queued.WaitAsync(Timeout));
         }
-        catch (ObjectDisposedException)
+        finally
         {
-            // Refused because the disposal got the gate first; what matters is that the call ended.
+            release.TrySetResult(true);
         }
 
         Assert.AreEqual(CaptureState.Stopped, capture.Status.State);
+        Assert.AreEqual(1, capture.StartCount);
     }
 
     [TestMethod]
@@ -817,12 +824,19 @@ public sealed class TunerControllerTests
             await controller.StartAsync(new CaptureRequest());
             var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             capture.StartBarrier = release.Task;
+            try
+            {
+                var change = controller.ChangeInputAsync(new CaptureRequest("usb-input", 0));
+                await WaitUntilAsync(() => capture.StartCount == 2);
+                capture.SimulateDeviceLost();
+                release.SetResult(true);
+                await change.WaitAsync(Timeout);
+            }
+            finally
+            {
+                release.TrySetResult(true);
+            }
 
-            var change = controller.ChangeInputAsync(new CaptureRequest("usb-input", 0));
-            await WaitUntilAsync(() => capture.StartCount == 2);
-            capture.SimulateDeviceLost();
-            release.SetResult(true);
-            await change.WaitAsync(Timeout);
             await Task.Delay(150);
 
             Assert.AreEqual(CaptureState.Running, capture.Status.State);
@@ -840,12 +854,19 @@ public sealed class TunerControllerTests
             await controller.PlayReferenceAsync(controller.Session.Targets[0], null);
             var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             player.PlaybackBarrier = release.Task;
+            try
+            {
+                var retune = controller.RetuneReferenceAsync(controller.Session.Targets[1], null);
+                await WaitUntilAsync(() => player.PlayCount == 2);
+                player.SimulateOutputFailure("The first output was unplugged.");
+                release.SetResult(true);
+                await retune.WaitAsync(Timeout);
+            }
+            finally
+            {
+                release.TrySetResult(true);
+            }
 
-            var retune = controller.RetuneReferenceAsync(controller.Session.Targets[1], null);
-            await WaitUntilAsync(() => player.PlayCount == 2);
-            player.SimulateOutputFailure("The first output was unplugged.");
-            release.SetResult(true);
-            await retune.WaitAsync(Timeout);
             await Task.Delay(150);
 
             Assert.IsTrue(player.IsPlaying);
